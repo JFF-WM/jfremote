@@ -51,6 +51,8 @@ class Jff:
         self._lock = threading.Lock()
         self._cursor = None
         self._watching = False
+        # whether jff's `window-thumbnail` knows `own` (None: not found out yet)
+        self._thumb_own = None
 
     def request(self, line):
         """Send one command line and return the reply, raising JffError on failure."""
@@ -99,6 +101,29 @@ class Jff:
 
     def fullscreen(self, view_id=None):
         self.request("fullscreen" if view_id is None else f"fullscreen {int(view_id)}")
+
+    def unminimize(self, view_id):
+        self.request(f"unminimize {int(view_id)}")
+
+    def window_thumbnail(self, view_id, max_w, max_h):
+        """A picture of a window that fits max_w x max_h (never enlarged): the path of the PNG jff wrote.
+
+        `own` asks for the window alone: without it a window in a container is pictured as the
+        whole container, so three windows of one tabbed container all showed the tab in front.
+        A jff without `own` is asked the old way (and remembered to be old).
+        """
+        line = f"window-thumbnail {int(view_id)} {int(max_w)} {int(max_h)}"
+        if self._thumb_own is not False:
+            try:
+                reply = self.request(line + " own")
+                self._thumb_own = True
+                return reply["path"]
+            except JffError as err:
+                old_jff = "optionally MAXW MAXH" in str(err) and "own" not in str(err)
+                if self._thumb_own or not old_jff:
+                    raise
+                self._thumb_own = False
+        return self.request(line)["path"]
 
     def toggle_overview(self):
         """Open or close the overview. Returns whether it is open afterwards (jff can decline)."""

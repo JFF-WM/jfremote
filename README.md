@@ -10,6 +10,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 - Keys: typed through a virtual keyboard (`virtual_input.py`, uinput).
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
+- Windows for the app: `GET /api/windows`, `POST /api/windows/<id>/focus`, and `/ws/windows`, which streams the window list and live thumbnails (jff's `window-thumbnail`, sent as JPEG) only while a client keeps it open.
 - Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files into `~/Downloads`.
 
 ## Setup

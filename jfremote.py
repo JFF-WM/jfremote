@@ -20,6 +20,7 @@ import tldextract
 from quart import (
     Quart,
     abort,
+    copy_current_websocket_context,
     jsonify,
     Response,
     request,
@@ -824,6 +825,220 @@ async def api_monitor_switch(name, op):
     else:
         switched_off[plain_monitor_name(name)] = name
     return jsonify({"name": name, "enabled": enabled})
+
+
+# --- windows: the app's window list, with live thumbnails ------------------------------------------
+
+# the picture sizes the app may ask for (px), and how often a window may be redrawn (per second)
+THUMB_MIN, THUMB_MAX = 120, 1000
+STREAM_FPS_MAX = 24
+# a window whose picture did not change for a few rounds is only looked at this often (seconds)
+STREAM_IDLE_INTERVAL = 0.5
+# a window jff cannot draw (minimized, say) is left alone this long (seconds)
+STREAM_FAILED_PAUSE = 3.0
+STREAM_LIST_INTERVAL = 1.0
+JPEG_QUALITY = 70
+THUMB_BACKGROUND = 0x1D2021
+
+
+def window_summary(view):
+    """The part of a jff window the app's list needs."""
+    return {
+        "id": view["id"],
+        "app_id": view.get("app_id") or "",
+        "title": view.get("title") or "",
+        "focused": bool(view.get("focused")),
+        "minimized": bool(view.get("minimized")),
+        "output": view.get("output"),
+        "workspace": view.get("workspace"),
+    }
+
+
+def list_windows():
+    """Every window as the app shows it (blocking: run in a thread)."""
+    return [window_summary(v) for v in jff.windows()]
+
+
+def take_thumbnail(view_id, max_w, max_h):
+    """The picture of a window as bytes: a JPEG (small), the PNG jff wrote when that cannot be made.
+
+    Returns (png_digest, bytes) so a caller can tell a picture from the one before without
+    converting it. Blocking: run in a thread.
+    """
+    path = jff.window_thumbnail(view_id, max_w, max_h)
+    try:
+        png = Path(path).read_bytes()
+    finally:
+        # the file is rewritten for every picture: do not leave one behind for each window ever seen
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return hash(png), png
+
+
+def thumbnail_to_jpeg(png):
+    """The PNG as an opaque JPEG on the app's dark background, or None when GdkPixbuf cannot."""
+    try:
+        loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+        loader.write(png)
+        loader.close()
+        pixbuf = loader.get_pixbuf()
+        if pixbuf.get_has_alpha():
+            pixbuf = pixbuf.composite_color_simple(
+                pixbuf.get_width(),
+                pixbuf.get_height(),
+                GdkPixbuf.InterpType.NEAREST,
+                255,
+                1,
+                THUMB_BACKGROUND,
+                THUMB_BACKGROUND,
+            )
+        ok, data = pixbuf.save_to_bufferv("jpeg", ["quality"], [str(JPEG_QUALITY)])
+        return bytes(data) if ok else None
+    except Exception as e:
+        print(f"thumbnail: JPEG conversion failed, sending the PNG: {e}")
+        return None
+
+
+def make_frame(view_id, max_w, max_h, previous_digest):
+    """(digest, frame) for a window; frame is None when the picture is the same as before."""
+    digest, png = take_thumbnail(view_id, max_w, max_h)
+    if digest == previous_digest:
+        return digest, None
+    return digest, struct.pack(">I", view_id) + (thumbnail_to_jpeg(png) or png)
+
+
+def clamp_int(value, low, high, default):
+    try:
+        return max(low, min(int(value), high))
+    except (TypeError, ValueError):
+        return default
+
+
+@app.route("/api/windows")
+async def api_windows():
+    """Every window (id, app_id, title, focused, minimized, output, workspace)."""
+    try:
+        return jsonify(
+            await asyncio.get_running_loop().run_in_executor(None, list_windows)
+        )
+    except JffError as e:
+        return jsonify({"error": str(e)}), 502
+
+
+def _focus_window(view_id):
+    view = next((v for v in jff.windows() if v["id"] == view_id), None)
+    if view is None:
+        raise JffError(f"no window with id {view_id}")
+    # `focus` switches workspace and leaves the overview, but does not bring a minimized window back
+    if view.get("minimized"):
+        jff.unminimize(view_id)
+    jff.focus(view_id)
+
+
+@app.route("/api/windows/<int:view_id>/focus", methods=["POST"])
+async def api_window_focus(view_id):
+    """Raise a window and give it the keyboard."""
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, _focus_window, view_id)
+    except JffError as e:
+        return jsonify({"error": str(e)}), 409
+    return jsonify({"status": "focused", "id": view_id})
+
+
+@app.websocket("/ws/windows")
+async def windows_stream():
+    """The window list and live thumbnails, for as long as the app keeps this open.
+
+    Nothing is drawn while no app is connected here: closing the window screen closes the socket
+    and jff is left alone. Query: w, h (the box a picture must fit, px), fps (pictures per
+    second per window, up to 24).
+
+    Server -> app: text `{"windows": [...]}` whenever the list changes, and binary frames
+    `4 bytes window id (big endian) + JPEG` whenever a window looks different.
+    App -> server: text `{"visible": [ids]}`, the windows on screen; only those are drawn.
+
+    One window at a time is asked of jff, and the next round only starts when the last one has
+    gone out, so a slow phone or a slow jff slows the stream down instead of piling up requests.
+    """
+    if not ip_in_allowed_range(websocket.remote_addr):
+        await websocket.close(code=1000)
+        return
+
+    max_w = clamp_int(websocket.args.get("w"), THUMB_MIN, THUMB_MAX, 480)
+    max_h = clamp_int(websocket.args.get("h"), THUMB_MIN, THUMB_MAX, 300)
+    fps = clamp_int(websocket.args.get("fps"), 1, STREAM_FPS_MAX, 6)
+    frame_time = 1.0 / fps
+    loop = asyncio.get_running_loop()
+
+    visible = None  # None until the app says which ones it shows: then all of them
+
+    @copy_current_websocket_context
+    async def listen():
+        nonlocal visible
+        while True:
+            message = await websocket.receive()
+            try:
+                ids = json.loads(message).get("visible")
+                if isinstance(ids, list):
+                    visible = {int(i) for i in ids}
+            except (ValueError, TypeError, AttributeError):
+                pass
+
+    listener = asyncio.ensure_future(listen())
+    digests = {}  # window id -> digest of its last picture
+    due = {}  # window id -> when to look at it next (monotonic)
+    still = {}  # window id -> rounds in a row it did not change
+    sent_list = None
+    next_list = 0.0
+    try:
+        while True:
+            started = time.monotonic()
+
+            if started >= next_list:
+                next_list = started + STREAM_LIST_INTERVAL
+                try:
+                    windows = await loop.run_in_executor(None, list_windows)
+                except JffError as e:
+                    await websocket.send(json.dumps({"error": str(e)}))
+                    windows = None
+                if windows is not None and windows != sent_list:
+                    sent_list = windows
+                    await websocket.send(json.dumps({"windows": windows}))
+                    alive = {w["id"] for w in windows}
+                    for table in (digests, due, still):
+                        for gone in set(table) - alive:
+                            del table[gone]
+
+            for view in sent_list or []:
+                view_id = view["id"]
+                now = time.monotonic()
+                if visible is not None and view_id not in visible:
+                    continue
+                if due.get(view_id, 0.0) > now:
+                    continue
+                try:
+                    digest, frame = await loop.run_in_executor(
+                        None, make_frame, view_id, max_w, max_h, digests.get(view_id)
+                    )
+                except (JffError, OSError, KeyError):
+                    due[view_id] = time.monotonic() + STREAM_FAILED_PAUSE
+                    continue
+                digests[view_id] = digest
+                if frame is None:
+                    still[view_id] = still.get(view_id, 0) + 1
+                else:
+                    still[view_id] = 0
+                    await websocket.send(frame)
+                idle = still[view_id] >= 3
+                due[view_id] = time.monotonic() + (
+                    STREAM_IDLE_INTERVAL if idle else frame_time
+                )
+
+            await asyncio.sleep(max(0.01, frame_time - (time.monotonic() - started)))
+    finally:
+        listener.cancel()
 
 
 # --- dragging windows: hold a modifier and the left button while the pointer moves --------------
