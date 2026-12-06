@@ -1,0 +1,909 @@
+"""Security for jfremote: a pinned self-signed certificate, paired devices and the limits around them.
+
+Kept apart from jfremote.py (no Quart, no GTK, no jff) so the `pair`, `devices`, `revoke` and
+`access` commands start fast and without touching uinput.
+
+State lives in ~/.local/share/jfremote (JFREMOTE_STATE_DIR overrides it), mode 0700:
+
+  cert.pem, key.pem   the server's self-signed certificate; the phone pins its SHA-256 fingerprint
+  devices.json        one entry per paired phone: only a hash of its token, never the token
+  pairing.json        the pairing that `jfremote pair` has open right now (a hash of its code)
+  auth.log            failed attempts, pairings and revocations
+"""
+
+import argparse
+import datetime
+import fcntl
+import fnmatch
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import logging
+import logging.handlers
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.parse
+from contextlib import contextmanager
+from pathlib import Path
+
+DEFAULT_PORT = 5000
+
+VIEW = "view"  # the window list and thumbnails
+CONTROL = "control"  # pointer, keys, scripts, uploads, everything else (includes view)
+PERMISSIONS = (VIEW, CONTROL)
+
+PAIR_SECONDS = 120  # how long a pairing code lives
+PAIR_MAX_WRONG_CODES = 3  # wrong codes before the open pairing is closed
+FAIL_LIMIT = 5  # failed attempts from one address ...
+FAIL_WINDOW = 60  # ... within this many seconds lock that address out ...
+LOCKOUT_SECONDS = 300  # ... for this long
+WATCH_NOTICE_INTERVAL = 300  # one "is watching" notification per device per this many seconds
+RELOAD_INTERVAL = 1.0  # how often devices.json is checked for a change made by the CLI
+LAST_SEEN_FLUSH = 30  # last-seen times are written to disk at most this often
+
+NAME_MAX = 40
+
+
+# --- where things are kept -----------------------------------------------------------------------
+
+
+def state_dir():
+    path = Path(
+        os.environ.get("JFREMOTE_STATE_DIR") or "~/.local/share/jfremote"
+    ).expanduser()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def load_ini(paths):
+    """The first jfremote.ini that can be read, as a dict ({} when there is none)."""
+    for file_path in paths:
+        try:
+            with open(os.path.expanduser(file_path), "rb") as f:
+                return tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+    return {}
+
+
+def parse_private_apps(value):
+    """`private_apps` from the ini: a list (or one string) of app ids, matched case-insensitively with * and ?."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(v).strip().lower() for v in value if str(v).strip()]
+
+
+def is_private(app_id, patterns):
+    app_id = (app_id or "").lower()
+    return bool(app_id) and any(fnmatch.fnmatchcase(app_id, p) for p in patterns)
+
+
+def interface_addresses():
+    """[(interface, ipv4)] of this PC, loopback left out."""
+    found = []
+    try:
+        import netifaces
+
+        for name in netifaces.interfaces():
+            for link in netifaces.ifaddresses(name).get(netifaces.AF_INET, []):
+                ip = link.get("addr", "")
+                if ip and not ip.startswith("127."):
+                    found.append((name, ip))
+    except ImportError:
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with probe:
+                probe.connect(("192.0.2.1", 9))  # no packet is sent
+                found.append(("default", probe.getsockname()[0]))
+        except OSError:
+            pass
+    return found
+
+
+def resolve_bind(value):
+    """`bind_address` from the ini: an IP, or the name of an interface (eth0, wlan0). Empty: all of them."""
+    value = str(value or "").strip()
+    if not value:
+        return "0.0.0.0"
+    try:
+        ipaddress.ip_address(value)
+        return value
+    except ValueError:
+        pass
+    for name, ip in interface_addresses():
+        if name == value:
+            return ip
+    # an address that cannot be found must stop the server, not quietly open it to every interface
+    raise SystemExit(
+        f"bind_address = {value!r} is neither an IP address nor a network interface of this PC"
+    )
+
+
+# --- the certificate -----------------------------------------------------------------------------
+
+
+def _write_private(path, data):
+    tmp = Path(f"{path}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _make_certificate(cert_path, key_path):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "jfremote")])
+    names = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    host = socket.gethostname()
+    if host:
+        names.append(x509.DNSName(host))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=3650))
+        .add_extension(x509.SubjectAlternativeName(names), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    _write_private(
+        key_path,
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+    )
+    _write_private(cert_path, cert.public_bytes(serialization.Encoding.PEM))
+
+
+def fingerprint(cert_path):
+    """SHA-256 of the certificate (DER), lowercase hex: what the phone pins."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    cert = x509.load_pem_x509_certificate(Path(cert_path).read_bytes())
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def ensure_certificate(directory=None):
+    """(cert path, key path, fingerprint); the certificate is made on the first run."""
+    directory = Path(directory) if directory else state_dir()
+    cert_path, key_path = directory / "cert.pem", directory / "key.pem"
+    if not (cert_path.exists() and key_path.exists()):
+        _make_certificate(cert_path, key_path)
+        print(f"Made the server certificate in {directory}")
+    return cert_path, key_path, fingerprint(cert_path)
+
+
+# --- the log, notifications ----------------------------------------------------------------------
+
+_logger = None
+
+
+def _printable(value, limit=200):
+    return re.sub(r"[^\x20-\x7e]", "?", str(value))[:limit]
+
+
+def log_event(message):
+    """One line on the screen and in auth.log (what is logged from the network is made printable first)."""
+    global _logger
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}"
+    print(f"[security] {line}")
+    try:
+        if _logger is None:
+            path = state_dir() / "auth.log"
+            _logger = logging.getLogger("jfremote.security")
+            _logger.setLevel(logging.INFO)
+            _logger.propagate = False
+            handler = logging.handlers.RotatingFileHandler(
+                path, maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+            )
+            _logger.addHandler(handler)
+            os.chmod(path, 0o600)
+        _logger.info(line)
+    except OSError as e:
+        print(f"[security] could not write auth.log: {e}")
+
+
+def notify(title, body):
+    """A desktop notification through notify-send; silently nothing when it is not installed."""
+    exe = shutil.which("notify-send")
+    if not exe:
+        return
+
+    def run():
+        try:
+            subprocess.run(
+                [exe, "--app-name=jfremote", "--", title, html.escape(body)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+_watch_noticed = {}
+
+
+def notify_watching(device):
+    """"<phone> is watching your windows", at most once in a while for each device."""
+    now = time.monotonic()
+    last = _watch_noticed.get(device["id"])
+    if last is not None and now - last < WATCH_NOTICE_INTERVAL:
+        return
+    _watch_noticed[device["id"]] = now
+    log_event(f"watching device={_printable(device['name'])} id={device['id']}")
+    notify("jfremote", f"{device['name']} is watching your windows")
+
+
+# --- devices -------------------------------------------------------------------------------------
+
+
+def hash_token(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def clean_name(name):
+    """A device name from the network made safe to show and log."""
+    name = re.sub(r"[\x00-\x1f\x7f]", " ", name) if isinstance(name, str) else ""
+    name = " ".join(name.split())[:NAME_MAX]
+    return name or "phone"
+
+
+class PairingClosed(Exception):
+    """Nobody ran `jfremote pair`, or its two minutes are over."""
+
+
+class PairingRejected(Exception):
+    """The code is wrong."""
+
+
+class DeviceStore:
+    """devices.json and pairing.json, shared between the server and the command line.
+
+    The server reads the file again when the command line changed it (checked once a second at
+    most), so a revoked phone is turned away at its next request.
+    """
+
+    def __init__(self, directory=None):
+        self.dir = Path(directory) if directory else state_dir()
+        self.path = self.dir / "devices.json"
+        self.pairing_path = self.dir / "pairing.json"
+        self._lock_path = self.dir / ".lock"
+        self._devices = {}
+        self._signature = None
+        self._checked = 0.0
+        self._flushed = time.monotonic()
+        self._seen = {}  # id -> (last_seen, last_ip) not written yet
+        self._mutex = threading.RLock()
+        self.refresh(force=True)
+
+    # file access
+
+    @contextmanager
+    def _file_lock(self):
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _read(self):
+        try:
+            data = json.loads(self.path.read_text())
+            return {d["id"]: d for d in data["devices"]}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            # an unreadable list must not let anybody in: it counts as empty
+            log_event(f"devices.json could not be read, no device is accepted: {e}")
+            return {}
+
+    def _write(self, devices):
+        payload = {"devices": sorted(devices.values(), key=lambda d: d["created"])}
+        _write_private(self.path, json.dumps(payload, indent=2).encode())
+
+    def _stat(self):
+        try:
+            st = self.path.stat()
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def refresh(self, force=False):
+        with self._mutex:
+            now = time.monotonic()
+            if not force and now - self._checked < RELOAD_INTERVAL:
+                return
+            self._checked = now
+            signature = self._stat()
+            if not force and signature == self._signature:
+                return
+            self._signature = signature
+            self._devices = self._read()
+            for device_id, (seen, ip) in self._seen.items():
+                if device_id in self._devices:
+                    self._devices[device_id]["last_seen"] = seen
+                    self._devices[device_id]["last_ip"] = ip
+
+    # reading
+
+    def all(self):
+        self.refresh()
+        return sorted((dict(d) for d in self._devices.values()), key=lambda d: d["created"])
+
+    def get(self, device_id):
+        self.refresh()
+        device = self._devices.get(device_id)
+        return dict(device) if device else None
+
+    def find_by_token(self, token):
+        self.refresh()
+        wanted = hash_token(token)
+        found = None
+        for device in self._devices.values():  # no early exit: the time does not tell which one matched
+            if hmac.compare_digest(wanted, device["token_hash"]):
+                found = device
+        return dict(found) if found else None
+
+    def find(self, reference):
+        """A device by id, id prefix or exact name; ValueError when none or several match."""
+        self.refresh(force=True)
+        reference = reference.strip()
+        matches = [
+            d
+            for d in self._devices.values()
+            if d["id"] == reference or d["name"].lower() == reference.lower()
+        ] or [d for d in self._devices.values() if d["id"].startswith(reference)]
+        if not reference or not matches:
+            raise ValueError(f"no device matches {reference!r} (see: jfremote devices)")
+        if len(matches) > 1:
+            raise ValueError(
+                f"{reference!r} matches {len(matches)} devices, use the id: "
+                + ", ".join(d["id"] for d in matches)
+            )
+        return dict(matches[0])
+
+    # changing
+
+    def _new_device(self, devices, name, permissions, ip):
+        token = secrets.token_urlsafe(32)  # 256 bits
+        device_id = secrets.token_hex(4)
+        while device_id in devices:
+            device_id = secrets.token_hex(4)
+        now = time.time()
+        device = {
+            "id": device_id,
+            "name": clean_name(name),
+            "token_hash": hash_token(token),
+            "permissions": permissions,
+            "created": now,
+            "last_seen": now,
+            "last_ip": ip or "",
+        }
+        devices[device_id] = device
+        return device, token
+
+    def revoke(self, reference):
+        device = self.find(reference)
+        with self._file_lock():
+            devices = self._read()
+            devices.pop(device["id"], None)
+            self._write(devices)
+        self.refresh(force=True)
+        log_event(f"revoked device={_printable(device['name'])} id={device['id']}")
+        return device
+
+    def set_permissions(self, reference, permissions):
+        if permissions not in PERMISSIONS:
+            raise ValueError(f"access must be one of: {', '.join(PERMISSIONS)}")
+        device = self.find(reference)
+        with self._file_lock():
+            devices = self._read()
+            if device["id"] in devices:
+                devices[device["id"]]["permissions"] = permissions
+                self._write(devices)
+        self.refresh(force=True)
+        log_event(
+            f"access device={_printable(device['name'])} id={device['id']} now={permissions}"
+        )
+        return device
+
+    def touch(self, device_id, ip):
+        """Remember that a device was seen now; written to disk every LAST_SEEN_FLUSH seconds."""
+        with self._mutex:
+            now = time.time()
+            self._seen[device_id] = (now, ip or "")
+            if device_id in self._devices:
+                self._devices[device_id]["last_seen"] = now
+                self._devices[device_id]["last_ip"] = ip or ""
+            if time.monotonic() - self._flushed >= LAST_SEEN_FLUSH:
+                self.flush()
+
+    def flush(self):
+        """Write the last-seen times. The file is read again first: a revoked device stays revoked."""
+        with self._mutex:
+            self._flushed = time.monotonic()
+            if not self._seen:
+                return
+            try:
+                with self._file_lock():
+                    devices = self._read()
+                    for device_id, (seen, ip) in self._seen.items():
+                        if device_id in devices:
+                            devices[device_id]["last_seen"] = seen
+                            devices[device_id]["last_ip"] = ip
+                    self._write(devices)
+            except OSError as e:
+                print(f"[security] could not write the last-seen times: {e}")
+                return
+            self._seen.clear()
+            self._signature = self._stat()
+
+    # pairing
+
+    def start_pairing(self, permissions=CONTROL, seconds=PAIR_SECONDS):
+        """Opens a pairing: returns (code, expiry). Only a hash of the code is stored."""
+        if permissions not in PERMISSIONS:
+            raise ValueError(f"access must be one of: {', '.join(PERMISSIONS)}")
+        code = secrets.token_urlsafe(16)
+        expires = time.time() + seconds
+        data = {
+            "code_hash": hash_token(code),
+            "expires": expires,
+            "permissions": permissions,
+            "wrong": 0,
+        }
+        with self._file_lock():
+            _write_private(self.pairing_path, json.dumps(data).encode())
+        return code, expires
+
+    def pending_pairing(self):
+        """The open pairing (a dict) or None; one that ran out is removed."""
+        try:
+            data = json.loads(self.pairing_path.read_text())
+            if time.time() < float(data["expires"]):
+                return data
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.close_pairing()
+        return None
+
+    def close_pairing(self):
+        with self._file_lock():
+            try:
+                self.pairing_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def pair_device(self, code, name, ip):
+        """Turns a correct, unused code into a device: returns (device, token).
+
+        PairingClosed when no pairing is open, PairingRejected for a wrong code (the third wrong
+        code closes the pairing). A code works once.
+        """
+        with self._file_lock():
+            try:
+                pending = json.loads(self.pairing_path.read_text())
+                if time.time() >= float(pending["expires"]):
+                    raise ValueError("expired")
+            except FileNotFoundError:
+                raise PairingClosed() from None
+            except (OSError, ValueError, KeyError, TypeError):
+                try:
+                    self.pairing_path.unlink()
+                except FileNotFoundError:
+                    pass
+                raise PairingClosed() from None
+
+            if not hmac.compare_digest(hash_token(code), pending["code_hash"]):
+                pending["wrong"] = int(pending.get("wrong", 0)) + 1
+                if pending["wrong"] >= PAIR_MAX_WRONG_CODES:
+                    self.pairing_path.unlink()
+                else:
+                    _write_private(self.pairing_path, json.dumps(pending).encode())
+                raise PairingRejected()
+
+            self.pairing_path.unlink()
+            devices = self._read()
+            device, token = self._new_device(devices, name, pending["permissions"], ip)
+            self._write(devices)
+        self.refresh(force=True)
+        return dict(device), token
+
+
+# --- who may do what ----------------------------------------------------------------------------
+
+
+def allows(have, needed):
+    return have == CONTROL or (have == VIEW and needed == VIEW)
+
+
+def required_permission(method, path):
+    """What a request needs: None (nothing: the app's icon files), VIEW or CONTROL.
+
+    The window list, the thumbnails and the icons that go with them are view; everything else,
+    also a route that does not exist yet, is control.
+    """
+    if path.startswith("/static/"):
+        return None
+    if path == "/ws/windows":
+        return VIEW
+    if method in ("GET", "HEAD") and (
+        path == "/api/windows" or path.startswith("/app_icon/")
+    ):
+        return VIEW
+    return CONTROL
+
+
+def bearer_token(headers):
+    header = headers.get("Authorization", "")
+    return header[7:].strip() if header.startswith("Bearer ") else ""
+
+
+class AttemptLimiter:
+    """FAIL_LIMIT failed attempts within FAIL_WINDOW seconds lock an address out for LOCKOUT_SECONDS."""
+
+    def __init__(self):
+        self._fails = {}  # ip -> [times]
+        self._locked = {}  # ip -> until (monotonic)
+        self._mutex = threading.Lock()
+
+    def locked_for(self, ip):
+        """Seconds left of the lockout (0: not locked)."""
+        with self._mutex:
+            until = self._locked.get(ip)
+            if until is None:
+                return 0
+            left = until - time.monotonic()
+            if left <= 0:
+                del self._locked[ip]
+                self._fails.pop(ip, None)
+                return 0
+            return int(left) + 1
+
+    def fail(self, ip):
+        """Counts a failed attempt; True when it locked the address out."""
+        with self._mutex:
+            now = time.monotonic()
+            if len(self._fails) > 1024:
+                self._fails = {
+                    k: [t for t in v if now - t < FAIL_WINDOW]
+                    for k, v in self._fails.items()
+                    if any(now - t < FAIL_WINDOW for t in v)
+                }
+            times = [t for t in self._fails.get(ip, []) if now - t < FAIL_WINDOW]
+            times.append(now)
+            self._fails[ip] = times
+            if len(times) >= FAIL_LIMIT:
+                self._locked[ip] = now + LOCKOUT_SECONDS
+                return True
+            return False
+
+    def ok(self, ip):
+        with self._mutex:
+            self._fails.pop(ip, None)
+
+
+def check_request(store, limiter, headers, ip, method, path):
+    """Decides a request or websocket: (device, None) when it may go on, (None, failure) when not.
+
+    A failure is (http status, message, seconds to wait or 0). Missing or wrong credentials count
+    toward the lockout of the address; an address that is locked out is refused before its token
+    is even looked at.
+    """
+    needed = required_permission(method, path)
+    if needed is None:
+        return None, None
+    ip = ip or "?"
+    left = limiter.locked_for(ip)
+    if left:
+        return None, (429, "too many failed attempts, try again later", left)
+
+    token = bearer_token(headers)
+    device = store.find_by_token(token) if token else None
+    if device is None:
+        reason = "wrong token" if token else "no token"
+        locked = limiter.fail(ip)
+        log_event(
+            f"failed attempt ip={_printable(ip)} {method} {_printable(path)}: {reason}"
+            + (f" -> locked out for {LOCKOUT_SECONDS}s" if locked else "")
+        )
+        return None, (401, "unauthorized", 0)
+    limiter.ok(ip)
+
+    if not allows(device["permissions"], needed):
+        log_event(
+            f"refused device={_printable(device['name'])} ip={_printable(ip)} "
+            f"{method} {_printable(path)}: needs {needed}, has {device['permissions']}"
+        )
+        return None, (403, f"this device is {device['permissions']} only", 0)
+
+    store.touch(device["id"], ip)
+    return device, None
+
+
+def session_valid(store, device_id, needed, ip=None):
+    """For a websocket that stays open: is the device still paired, and still allowed to do this?"""
+    device = store.get(device_id)
+    if device is None or not allows(device["permissions"], needed):
+        return False
+    store.touch(device_id, ip)
+    return True
+
+
+def handle_pair(store, limiter, ip, payload):
+    """POST /pair: (http status, body). Works only while `jfremote pair` has a pairing open."""
+    ip = ip or "?"
+    left = limiter.locked_for(ip)
+    if left:
+        return 429, {"error": "too many failed attempts, try again later", "retry_after": left}
+
+    code = payload.get("code") if isinstance(payload, dict) else None
+    name = payload.get("name") if isinstance(payload, dict) else None
+    try:
+        if not isinstance(code, str) or not code or len(code) > 128:
+            raise PairingRejected()
+        device, token = store.pair_device(code, name, ip)
+    except (PairingClosed, PairingRejected) as e:
+        locked = limiter.fail(ip)
+        closed = isinstance(e, PairingClosed)
+        log_event(
+            f"failed pairing ip={_printable(ip)}: "
+            + ("no pairing is open" if closed else "wrong code")
+            + (f" -> locked out for {LOCKOUT_SECONDS}s" if locked else "")
+        )
+        message = (
+            "pairing is not open: run `python jfremote.py pair` on the PC"
+            if closed
+            else "wrong pairing code"
+        )
+        return 403, {"error": message}
+
+    limiter.ok(ip)
+    log_event(
+        f"paired device={_printable(device['name'])} id={device['id']} "
+        f"access={device['permissions']} ip={_printable(ip)}"
+    )
+    notify("jfremote", f"{device['name']} was paired ({device['permissions']})")
+    return 200, {
+        "id": device["id"],
+        "name": device["name"],
+        "token": token,
+        "permissions": device["permissions"],
+    }
+
+
+# --- small checks for the hardening fixes --------------------------------------------------------
+
+
+def safe_filename(name):
+    """The plain file name of an upload (no folders, no ..), or None when nothing usable is left."""
+    if not isinstance(name, str):
+        return None
+    name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or name in (".", "..") or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return None
+    if len(name.encode()) > 255:
+        return None
+    return name
+
+
+def script_path(directory, name):
+    """The path of a .py file directly inside `directory`, or None. Nothing outside it can be run."""
+    if (
+        not isinstance(name, str)
+        or not name.endswith(".py")
+        or name != os.path.basename(name)
+        or name in (".", "..")
+    ):
+        return None
+    path = os.path.join(directory, name)
+    return path if os.path.isfile(path) else None
+
+
+def clean_url(url):
+    """The url as it may go into a command line for jff: a string with no control characters."""
+    if (
+        not isinstance(url, str)
+        or not url.strip()
+        or len(url) > 2000
+        or any(ord(c) < 32 or ord(c) == 127 for c in url)
+    ):
+        raise ValueError("invalid URL")
+    return url.strip()
+
+
+# --- the command line: pair, devices, revoke, access ---------------------------------------------
+
+
+def _when(timestamp):
+    if not timestamp:
+        return "never"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp))
+
+
+def _default_host(ini):
+    bind = str(ini.get("bind_address") or "").strip()
+    if bind:
+        return resolve_bind(bind), []
+    wanted = ini.get("local_network_range")
+    candidates = [
+        ip
+        for name, ip in interface_addresses()
+        if not any(bad in name.lower() for bad in ("tun", "tap", "vpn"))
+    ]
+    if isinstance(wanted, str) and wanted:
+        try:
+            network = ipaddress.ip_network(wanted, strict=False)
+            inside = [ip for ip in candidates if ipaddress.ip_address(ip) in network]
+            candidates = inside + [ip for ip in candidates if ip not in inside]
+        except ValueError:
+            pass
+    return (candidates[0] if candidates else None), candidates[1:]
+
+
+def _print_qr(text):
+    try:
+        import segno
+
+        segno.make(text, error="m").terminal(compact=True)
+    except ImportError:
+        print("(install segno to see a QR code here: pip install segno)")
+    except Exception as e:  # a terminal that cannot draw it
+        print(f"(could not draw the QR code: {e})")
+
+
+def cmd_pair(args, ini, store):
+    permissions = VIEW if args.view_only else CONTROL
+    host, others = (args.host, []) if args.host else _default_host(ini)
+    if not host:
+        print("Could not find this PC's address: pass it with --host")
+        return 1
+    port = args.port or DEFAULT_PORT
+    _, _, fp = ensure_certificate()
+    code, expires = store.start_pairing(permissions)
+    code_hash = hash_token(code)
+    uri = "jfremote://pair?" + urllib.parse.urlencode(
+        {"v": 1, "host": host, "port": port, "fp": fp, "code": code}
+    )
+    before = {d["id"] for d in store.all()}
+
+    print(f"Pairing a phone with {permissions} access. Scan this in the jfconnect app (Settings):\n")
+    _print_qr(uri)
+    print(f"\nOr paste this link in the app:\n{uri}\n")
+    print(f"Address {host}:{port}, certificate {fp[:16]}…")
+    if others:
+        print(f"This PC is also at {', '.join(others)} (use --host to put another in the QR)")
+    try:
+        probe = socket.create_connection((host, port), timeout=0.5)
+        probe.close()
+    except OSError:
+        print(f"Warning: nothing answers on {host}:{port} yet, is jfremote running?")
+    print(f"The code works once and for {PAIR_SECONDS // 60} minutes. Ctrl+C cancels.")
+
+    try:
+        while time.time() < expires:
+            time.sleep(0.5)
+            pending = store.pending_pairing()
+            if pending is None or pending.get("code_hash") != code_hash:
+                store.refresh(force=True)
+                new = [d for d in store.all() if d["id"] not in before]
+                if new:
+                    print(f"\nPaired: {new[0]['name']} (id {new[0]['id']}, {new[0]['permissions']})")
+                    return 0
+                print("\nPairing was closed (too many wrong codes, or another `pair` replaced it).")
+                return 1
+        store.close_pairing()
+        print("\nThe code expired. Run `pair` again.")
+        return 1
+    except KeyboardInterrupt:
+        store.close_pairing()
+        print("\nCancelled.")
+        return 1
+
+
+def cmd_devices(args, ini, store):
+    devices = store.all()
+    if not devices:
+        print("No paired devices. Pair one with: python jfremote.py pair")
+        return 0
+    rows = [("ID", "NAME", "ACCESS", "PAIRED", "LAST SEEN", "LAST IP")]
+    for d in devices:
+        rows.append(
+            (d["id"], d["name"], d["permissions"], _when(d["created"]), _when(d["last_seen"]), d["last_ip"] or "-")
+        )
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    print("\nLast seen is written to disk every 30 seconds.")
+    return 0
+
+
+def cmd_revoke(args, ini, store):
+    try:
+        device = store.revoke(args.device)
+    except ValueError as e:
+        print(e)
+        return 1
+    print(f"Revoked {device['name']} (id {device['id']}). It is turned away at its next request.")
+    return 0
+
+
+def cmd_access(args, ini, store):
+    try:
+        device = store.set_permissions(args.device, args.level)
+    except ValueError as e:
+        print(e)
+        return 1
+    print(f"{device['name']} (id {device['id']}) now has {args.level} access.")
+    return 0
+
+
+def cli_main(argv, ini_paths=None):
+    parser = argparse.ArgumentParser(
+        prog="jfremote.py",
+        description="Manage the phones that may use jfremote. Without a command the server starts.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pair = sub.add_parser("pair", help="show a QR code that pairs one phone (valid for 2 minutes)")
+    pair.add_argument("--view-only", action="store_true", help="the phone may only see the windows")
+    pair.add_argument("--host", help="the address to put in the QR (default: this PC's address)")
+    pair.add_argument("--port", type=int, help=f"the server's port (default {DEFAULT_PORT})")
+    pair.set_defaults(run=cmd_pair)
+
+    devices = sub.add_parser("devices", help="list the paired phones")
+    devices.set_defaults(run=cmd_devices)
+
+    revoke = sub.add_parser("revoke", help="remove a paired phone")
+    revoke.add_argument("device", help="its id or name (see `devices`)")
+    revoke.set_defaults(run=cmd_revoke)
+
+    access = sub.add_parser("access", help="change what a paired phone may do")
+    access.add_argument("device", help="its id or name")
+    access.add_argument("level", choices=PERMISSIONS, help="view: windows only, control: everything")
+    access.set_defaults(run=cmd_access)
+
+    args = parser.parse_args(argv)
+    ini = load_ini(
+        ini_paths or [os.path.expanduser("~/.config/jfremote.ini"), "config/jfremote.ini"]
+    )
+    return args.run(args, ini, DeviceStore())
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main(sys.argv[1:]))

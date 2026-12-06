@@ -1,3 +1,5 @@
 quart==0.18.4
 evdev
 websockets>=10.0
+cryptography
+segno>=1.5

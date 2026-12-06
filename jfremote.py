@@ -1,10 +1,18 @@
+import sys
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    # `python jfremote.py pair|devices|revoke|access`: no jff, uinput or GTK needed for these
+    from jfremote_security import cli_main
+
+    sys.exit(cli_main(sys.argv[1:]))
+
 import asyncio
 import base64
 import ipaddress
 import json
 import os
 import re
-import secrets
+import shlex
 import shutil
 import socket
 import struct
@@ -21,6 +29,7 @@ from quart import (
     Quart,
     abort,
     copy_current_websocket_context,
+    g,
     jsonify,
     Response,
     request,
@@ -33,6 +42,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 
+import jfremote_security as security
 from jff_ipc import Jff, JffError
 from virtual_input import VirtualInput
 
@@ -40,11 +50,18 @@ jff = Jff()
 keys = VirtualInput()
 
 app = Quart(__name__)
+# the only request body read before a phone is paired is /pair's: keep every body small
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
 
 @app.before_serving
 async def follow_jff_clicks():
     jff.follow_clicks()
+
+
+@app.after_serving
+async def save_device_state():
+    devices.flush()
 
 
 local_network_range = ""
@@ -61,13 +78,13 @@ config_paths = [
     "config/jfremote.ini",  # Fallback
 ]
 
-local_network_range = "Key not found"  # Default value
+local_network_range = ""  # Default value: the network of this PC
 
 for file_path in config_paths:
     try:
         with open(file_path, "rb") as f:
             config = tomllib.load(f)
-            local_network_range = config.get("local_network_range", "Key not found")
+            local_network_range = config.get("local_network_range", "")
             break  # Stop after the first successful read
     except FileNotFoundError:
         print(f"Info: The file '{file_path}' was not found.")
@@ -77,23 +94,21 @@ for file_path in config_paths:
         print(f"An unexpected error occurred while reading '{file_path}': {e}")
 
 
-# token the native Android app sends as `Authorization: Bearer <token>` (empty = disabled)
-API_TOKEN = ""
-for file_path in config_paths:
-    try:
-        with open(file_path, "rb") as f:
-            API_TOKEN = str(tomllib.load(f).get("api_token", "")).strip()
-            break
-    except Exception:
-        continue
+# --- security: the certificate, the paired phones, what is never captured -------------------------
+# (the phones are paired with `python jfremote.py pair`, see jfremote_security.py)
 
-
-def token_ok(headers):
-    """True when the request carries the configured api_token as a Bearer token."""
-    header = headers.get("Authorization", "")
-    if not API_TOKEN or not header.startswith("Bearer "):
-        return False
-    return secrets.compare_digest(header[7:].strip(), API_TOKEN)
+INI = security.load_ini(config_paths)
+if INI.get("api_token"):
+    print(
+        "Info: api_token in jfremote.ini is not used any more: pair the phone with `python jfremote.py pair`"
+    )
+# windows of these apps (app ids, * and ? allowed) are never captured: the app shows a placeholder
+PRIVATE_APPS = security.parse_private_apps(INI.get("private_apps"))
+# the address the server listens on: an IP or an interface name (empty: every interface)
+BIND_ADDRESS = security.resolve_bind(INI.get("bind_address"))
+CERT_FILE, KEY_FILE, CERT_FINGERPRINT = security.ensure_certificate()
+devices = security.DeviceStore()
+attempts = security.AttemptLimiter()
 
 
 class PointerMover:
@@ -436,21 +451,34 @@ if not local_network_range:
     local_network_range = get_local_network_range()
 
 # You can allow more than one range. Use the list format: [local_network_range, "192.168.1.0/24"]
-ALLOWED_IP_RANGES = [local_network_range]
+ALLOWED_IP_RANGES = [local_network_range] if local_network_range else []
 
 # Check if IP is within allowed range
 
 
 def ip_in_allowed_range(ip):
-    return any(
-        ipaddress.ip_address(ip) in ipaddress.ip_network(range)
-        for range in ALLOWED_IP_RANGES
-    )
+    try:
+        return any(
+            ipaddress.ip_address(ip) in ipaddress.ip_network(range)
+            for range in ALLOWED_IP_RANGES
+        )
+    except ValueError:
+        return False  # an address or a range that cannot be read is never allowed
 
 
 def get_domain_name(url):
     extracted = tldextract.extract(url)
     return f"{extracted.domain}"
+
+
+def edge_command(url):
+    """The shell line that opens url as an Edge app window; the url is quoted, so it stays one word."""
+    prefix = "mullvad-exclude " if shutil.which("mullvad-exclude") else ""
+    return (
+        "XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland "
+        f"{prefix}microsoft-edge-stable --enable-features=UseOzonePlatform "
+        f"--ozone-platform=wayland --gtk-version=4 {shlex.quote('--app=' + url)}"
+    )
 
 
 def focus_if_already_open(streaming):
@@ -658,19 +686,39 @@ async def launch_app():
 
 @app.before_request
 async def check_auth():
-    # the app's icons and lists come over HTTP: every route needs the token,
-    # except the one icon the menu loads from /static
-    if request.path.startswith("/static/") or token_ok(request.headers):
+    # every route needs the token of a paired phone (and the permission for the route), except
+    # the icon the menu loads from /static and /pair, which only works while `pair` has a pairing open
+    if request.method == "POST" and request.path == "/pair":
         return
-    return jsonify({"error": "unauthorized"}), 401
+    device, failure = security.check_request(
+        devices, attempts, request.headers, request.remote_addr, request.method, request.path
+    )
+    if failure:
+        status, message, wait = failure
+        return jsonify({"error": message}), status, ({"Retry-After": str(wait)} if wait else {})
+    g.device = device
 
 
 @app.before_websocket
 async def check_ws_auth():
     # before_request does not run for websockets: without this /ws was open to the whole subnet
-    if token_ok(websocket.headers):
-        return
-    abort(401)
+    device, failure = security.check_request(
+        devices, attempts, websocket.headers, websocket.remote_addr, "GET", websocket.path
+    )
+    if failure:
+        abort(failure[0])
+    g.device = device
+
+
+@app.route("/pair", methods=["POST"])
+async def pair():
+    """A phone trades the one-time code from the QR for its own token (see jfremote_security.handle_pair)."""
+    if not ip_in_allowed_range(request.remote_addr):
+        return jsonify({"error": "not allowed from this network"}), 403
+    status, body = security.handle_pair(
+        devices, attempts, request.remote_addr, await request.get_json(silent=True)
+    )
+    return jsonify(body), status
 
 
 @app.route("/scripts")
@@ -842,11 +890,14 @@ THUMB_BACKGROUND = 0x1D2021
 
 
 def window_summary(view):
-    """The part of a jff window the app's list needs."""
+    """The part of a jff window the app's list needs. A private window has no title and is never captured."""
+    app_id = view.get("app_id") or ""
+    private = security.is_private(app_id, PRIVATE_APPS)
     return {
         "id": view["id"],
-        "app_id": view.get("app_id") or "",
-        "title": view.get("title") or "",
+        "app_id": app_id,
+        "title": "" if private else (view.get("title") or ""),
+        "private": private,
         "focused": bool(view.get("focused")),
         "minimized": bool(view.get("minimized")),
         "output": view.get("output"),
@@ -966,6 +1017,9 @@ async def windows_stream():
         await websocket.close(code=1000)
         return
 
+    device = g.device
+    security.notify_watching(device)
+
     max_w = clamp_int(websocket.args.get("w"), THUMB_MIN, THUMB_MAX, 480)
     max_h = clamp_int(websocket.args.get("h"), THUMB_MIN, THUMB_MAX, 300)
     fps = clamp_int(websocket.args.get("fps"), 1, STREAM_FPS_MAX, 6)
@@ -996,6 +1050,13 @@ async def windows_stream():
         while True:
             started = time.monotonic()
 
+            # revoked (or no longer allowed to see windows) while the screen is open: stop at once
+            if not security.session_valid(
+                devices, device["id"], security.VIEW, websocket.remote_addr
+            ):
+                await websocket.close(code=1008)
+                return
+
             if started >= next_list:
                 next_list = started + STREAM_LIST_INTERVAL
                 try:
@@ -1014,6 +1075,8 @@ async def windows_stream():
             for view in sent_list or []:
                 view_id = view["id"]
                 now = time.monotonic()
+                if view.get("private"):
+                    continue  # a private app's window is never captured
                 if visible is not None and view_id not in visible:
                     continue
                 if due.get(view_id, 0.0) > now:
@@ -1137,10 +1200,18 @@ async def websocket_session():
         await websocket.close(code=1000)
         return
 
+    device = g.device
+
     while True:
         try:
             # Receive a message from the WebSocket client
             message = await websocket.receive()
+            # revoked, or no longer allowed to control, since the last message: nothing more is run
+            if not security.session_valid(
+                devices, device["id"], security.CONTROL, client_ip
+            ):
+                await websocket.close(code=1008)
+                break
             # move_cursor and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
             if (
                 '"move_cursor"' not in message
@@ -1238,9 +1309,10 @@ async def websocket_session():
                         )
                         continue
 
-                    script_path = os.path.join(SCRIPTS_DIR, script)
+                    # only a .py file that is directly inside scripts/ can run
+                    script_path = security.script_path(SCRIPTS_DIR, script)
 
-                    if not os.path.exists(script_path):
+                    if script_path is None:
                         await websocket.send(json.dumps({"error": "Script not found"}))
                         continue
 
@@ -1283,10 +1355,13 @@ async def websocket_session():
                         )
                         continue
 
-                    filename = args["filename"]
-                    file_data = args["file_data"]
-
                     try:
+                        # only the plain file name counts: no folder, no ".." can take it out of UPLOAD_DIR
+                        filename = security.safe_filename(args["filename"])
+                        if filename is None:
+                            raise ValueError("invalid file name")
+                        file_data = args["file_data"]
+
                         # Decode the base64 file data
                         file_bytes = base64.b64decode(file_data)
                         file_path = os.path.join(UPLOAD_DIR, filename)
@@ -1324,15 +1399,17 @@ async def websocket_session():
                             json.dumps({"error": "Invalid arguments for open_url"})
                         )
                         continue
-                    url = args[0]
+                    try:
+                        url = security.clean_url(args[0])
+                    except ValueError:
+                        await websocket.send(json.dumps({"error": "Invalid URL"}))
+                        continue
                     already_open = focus_if_already_open(url)
                     if already_open:
                         continue
                     if not already_open:
                         try:
-                            edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
-                            if shutil.which("mullvad-exclude"):
-                                edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland mullvad-exclude microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
+                            edge = edge_command(url)
                             jff.spawn_sh(f"killall -9 msedge; {edge}")
                             await asyncio.sleep(2)
                             focused = jff.focused()
@@ -1353,11 +1430,13 @@ async def websocket_session():
                             json.dumps({"error": "Invalid arguments for open_url"})
                         )
                         continue
-                    url = args[0]
                     try:
-                        edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
-                        if shutil.which("mullvad-exclude"):
-                            edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland mullvad-exclude microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
+                        url = security.clean_url(args[0])
+                    except ValueError:
+                        await websocket.send(json.dumps({"error": "Invalid URL"}))
+                        continue
+                    try:
+                        edge = edge_command(url)
                         jff.spawn_sh(f"killall -9 msedge; {edge}")
                         await asyncio.sleep(2)
                         focused = jff.focused()
@@ -1478,4 +1557,13 @@ async def websocket_session():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=jfremote_port)
+    print(f"jfremote on https://{BIND_ADDRESS}:{jfremote_port}")
+    print(f"certificate fingerprint (sha256): {CERT_FINGERPRINT}")
+    if not devices.all():
+        print("No phone is paired yet: run `python jfremote.py pair`")
+    app.run(
+        host=BIND_ADDRESS,
+        port=jfremote_port,
+        certfile=str(CERT_FILE),
+        keyfile=str(KEY_FILE),
+    )
