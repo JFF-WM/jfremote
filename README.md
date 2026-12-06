@@ -1,0 +1,64 @@
+# jfremote
+
+The server for the **jfremote Android app**: a remote control for the jff compositor. The phone
+becomes a touchpad, keyboard, volume control and launcher for the PC. There is no web page, the
+app talks to the server through a websocket (`/ws`) and a few JSON routes.
+
+## What it does
+
+- Pointer: move, click, scroll and window drag, through jff's IPC (`jff_ipc.py`).
+- Keys: typed through a virtual keyboard (`virtual_input.py`, uinput).
+- Volume (`pactl` or `amixer`), fullscreen, overview, close window.
+- Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
+- Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files into `~/Downloads`.
+
+## Setup
+
+Needs Python 3.11+, a running jff, `python-evdev` with write access to `/dev/uinput`, GTK 4 (PyGObject)
+and `pactl` or `amixer`.
+
+1. `pip install -r requirements.txt`
+2. Put a token in `~/.config/jfremote.ini` (or `config/jfremote.ini`):
+
+   ```
+   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+   ```toml
+   local_network_range = "192.168.1.0/24"   # empty: the network of this PC
+   api_token = "the token"
+   ```
+
+3. `python jfremote.py`, then allow the port, for example `sudo ufw allow from 192.168.1.0/24 to any port 5000`.
+4. In the app's Settings: the PC address, port 5000 and the same token.
+
+Every request needs `Authorization: Bearer <token>` (only `/static/` is open), and the websocket
+refuses phones outside `local_network_range`.
+
+## Configuration
+
+`~/.config/jfremote.ini` is read first, then `config/jfremote.ini`:
+
+| key                              | meaning                                               |
+| -------------------------------- | ----------------------------------------------------- |
+| `api_token`                      | the token the app sends                               |
+| `local_network_range`            | networks allowed on the websocket                     |
+| `temporary_cursor_size`          | cursor size while you move the pointer from the phone |
+| `touchpad_speed`, `scroll_speed` | sent to the app                                       |
+
+## Menu cards
+
+`menu.json` is the list the app shows in its menu: `name`, `icon` (a URL or `/static/...`), `url` and an
+optional `position`. A `url` starting with `http` is opened in the browser on the PC, `/steam`,
+`/commands` open the app's own screens.
+
+## Scripts
+
+Every `.py` file in `scripts/` is a button in the app's Commands screen. The line `LABEL: Name` in the
+file gives the button its text.
+
+## Notes on jff
+
+- jff can't report where the pointer is, so jfremote keeps track of it and resyncs on every click.
+  The first move after starting puts the pointer in the middle of the first monitor.
+- The overview button runs jff's `toggle-overview`.

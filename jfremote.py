@@ -1,0 +1,1266 @@
+import asyncio
+import base64
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+import tomllib
+import vdf
+import requests
+from concurrent.futures import ThreadPoolExecutor
+import netifaces
+import tldextract
+from quart import (
+    Quart,
+    abort,
+    jsonify,
+    Response,
+    request,
+    websocket,
+)
+import gi
+from pathlib import Path
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
+
+from jff_ipc import Jff, JffError
+from virtual_input import VirtualInput
+
+jff = Jff()
+keys = VirtualInput()
+
+app = Quart(__name__)
+
+
+@app.before_serving
+async def follow_jff_clicks():
+    jff.follow_clicks()
+
+
+local_network_range = ""
+jfremote_port = 5000
+
+# Define the upload directory
+UPLOAD_DIR = os.path.expanduser("~/Downloads")
+
+BASE_DIR = Path(__file__).parent
+MENU_FILE = BASE_DIR / "menu.json"
+
+config_paths = [
+    os.path.expanduser("~/.config/jfremote.ini"),  # First priority
+    "config/jfremote.ini",  # Fallback
+]
+
+local_network_range = "Key not found"  # Default value
+
+for file_path in config_paths:
+    try:
+        with open(file_path, "rb") as f:
+            config = tomllib.load(f)
+            local_network_range = config.get("local_network_range", "Key not found")
+            break  # Stop after the first successful read
+    except FileNotFoundError:
+        print(f"Info: The file '{file_path}' was not found.")
+    except tomllib.TOMLDecodeError:
+        print(f"Error: The file '{file_path}' is not a valid TOML file.")
+    except Exception as e:
+        print(f"An unexpected error occurred while reading '{file_path}': {e}")
+
+
+# token the native Android app sends as `Authorization: Bearer <token>` (empty = disabled)
+API_TOKEN = ""
+for file_path in config_paths:
+    try:
+        with open(file_path, "rb") as f:
+            API_TOKEN = str(tomllib.load(f).get("api_token", "")).strip()
+            break
+    except Exception:
+        continue
+
+
+def token_ok(headers):
+    """True when the request carries the configured api_token as a Bearer token."""
+    header = headers.get("Authorization", "")
+    if not API_TOKEN or not header.startswith("Bearer "):
+        return False
+    return secrets.compare_digest(header[7:].strip(), API_TOKEN)
+
+
+class PointerMover:
+    """Latest-wins pointer moves.
+
+    The touchpad and the air mouse send ~80 move_cursor a second and every jff request opens a
+    socket, so answering each one in turn made a queue (the lag). Here a move only stores the newest
+    target; one worker sends it to jff, off the event loop, and whatever arrived meanwhile is
+    replaced by the newest. A target jff already got, with the pointer still where it ended up, is
+    not sent again.
+    """
+
+    def __init__(self):
+        self._target = None
+        self._running = False
+        self._last_target = None
+        self._ended = None
+        # JFREMOTE_STATS=1 prints, once a second while moves arrive, how many came in and how many reached jff
+        self._stats = os.environ.get("JFREMOTE_STATS") == "1"
+        self._window = time.monotonic()
+        self._received = self._to_jff = self._skipped = 0
+        self.last_move = time.monotonic()
+
+    def _count(self):
+        now = time.monotonic()
+        if now - self._window >= 1:
+            print(
+                f"move_cursor/s: received={self._received} "
+                f"to_jff={self._to_jff} skipped_same_spot={self._skipped}"
+            )
+            self._window = now
+            self._received = self._to_jff = self._skipped = 0
+
+    def move(self, x, y):
+        self.last_move = time.monotonic()
+        if self._stats:
+            self._received += 1
+            self._count()
+        self._target = (int(round(x)), int(round(y)))
+        if not self._running:
+            self._running = True
+            asyncio.ensure_future(self._run())
+
+    async def idle(self):
+        """Wait until every move received so far reached jff (a position answer must include them)."""
+        while self._running:
+            await asyncio.sleep(0.002)
+
+    async def _run(self):
+        loop = asyncio.get_running_loop()
+        try:
+            while self._target is not None:
+                target, self._target = self._target, None
+                if target == self._last_target and jff.cursor_known() == self._ended:
+                    self._skipped += 1
+                    continue  # the same spot again: nothing to tell jff
+                self._to_jff += 1
+                try:
+                    self._ended = await loop.run_in_executor(
+                        None, jff.move_cursor, *target
+                    )
+                    self._last_target = target
+                except Exception as e:
+                    self._last_target = None
+                    print(f"Failed to move cursor: {e}")
+        finally:
+            self._running = False
+
+
+mover = PointerMover()
+
+# the buttons jff clicks itself, the others go through uinput
+JFF_CLICKS = {"BTN_LEFT": "left", "BTN_RIGHT": "right", "BTN_MIDDLE": "middle"}
+
+
+def get_temporary_cursor_size():
+    config_path = os.path.expanduser("~/.config/jfremote.ini")
+
+    try:
+        with open(config_path, "rb") as f:
+            config = tomllib.load(f)
+        return config.get("temporary_cursor_size", 64)  # Default to 64 if not found
+    except FileNotFoundError:
+        print(f"Config file not found at {config_path}")
+        return 64
+    except tomllib.TOMLDecodeError:
+        print("Invalid TOML format in config file")
+        return 64
+
+
+def get_cursor_size():
+    try:
+        result = subprocess.run(
+            "gsettings get org.gnome.desktop.interface cursor-size".split(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(result.stdout.strip())
+    except (ValueError, subprocess.SubprocessError) as e:
+        print(f"Error getting cursor size: {e}")
+        return 32  # Fallback to default size
+
+
+DEFAULT_CURSOR_SIZE = get_cursor_size()
+TEMPORARY_CURSOR_SIZE = get_temporary_cursor_size()
+RESET_DELAY_SECONDS = 10
+
+# Global timer object (None initially)
+reset_timer = None
+
+
+def launch_steam_game_hidden(app_id):
+    try:
+        # This is the most reliable method to launch without showing Steam UI
+        subprocess.Popen(
+            [
+                "steam",
+                "-silent",  # Prevents Steam UI from showing
+                "-applaunch",  # Direct game launch parameter
+                app_id,
+                "-novid",  # Skip game splash screens (if supported by game)
+            ]
+        )
+        return True
+    except Exception as e:
+        print(f"Error launching game: {e}")
+        return False
+
+
+def get_steam_installed_games():
+    steam_path = ""
+    # Common Steam installation locations
+    possible_paths = [
+        os.path.expanduser("~/.local/share/Steam"),  # Linux
+        os.path.expanduser("~/.steam/steam"),  # Alternative Linux
+        "C:/Program Files (x86)/Steam",  # Windows
+        "C:/Program Files/Steam",  # Alternative Windows
+    ]
+
+    # Find Steam installation path
+    for path in possible_paths:
+        if os.path.exists(path):
+            steam_path = path
+            break
+
+    if not steam_path:
+        return {}
+
+    # Improved exclusion patterns
+    exclude_patterns = [
+        r"^Proton.*",  # All Proton versions
+        r"^Steam Linux Runtime.*",
+        r"^Steamworks Common Redist.*",
+        r"^Steam Client.*",
+        r"^Steam Controller.*",
+        r"^SteamVR.*",
+        r"^Vulkan.*",
+        r"^Pressure Vessel.*",
+        r"^Mesa.*",
+        r"^DXVK.*",
+        r"^BattleEye.*",
+        r"^EasyAntiCheat.*",
+    ]
+
+    # Parse libraryfolders.vdf
+    libraryfolders_path = os.path.join(steam_path, "steamapps", "libraryfolders.vdf")
+    if not os.path.exists(libraryfolders_path):
+        return {}
+
+    with open(libraryfolders_path, "r", encoding="utf-8") as f:
+        library_data = vdf.load(f)
+
+    games_dict = {}
+    appids = []
+
+    # Check each library folder
+    for folder_id, folder_data in library_data.get("libraryfolders", {}).items():
+        if not folder_id.isdigit():
+            continue
+
+        apps_path = os.path.join(folder_data["path"], "steamapps")
+
+        # Check for appmanifest files
+        for filename in os.listdir(apps_path):
+            if filename.startswith("appmanifest_") and filename.endswith(".acf"):
+                app_id = filename[12:-4]
+                appmanifest_path = os.path.join(apps_path, filename)
+
+                with open(appmanifest_path, "r", encoding="utf-8") as f:
+                    app_data = vdf.load(f)["AppState"]
+
+                game_name = app_data.get("name", "Unknown")
+
+                # Skip if no name or matches exclusion patterns
+                if not game_name or game_name == "Unknown":
+                    continue
+
+                # Check against all exclusion patterns
+                if any(
+                    re.match(pattern, game_name, re.IGNORECASE)
+                    for pattern in exclude_patterns
+                ):
+                    continue
+
+                # Add to dictionary and collect appid for API call
+                games_dict[game_name] = {
+                    "appid": app_id,
+                    "image_url": None,  # Will be filled by API call
+                }
+                appids.append(app_id)
+
+    # Fetch image URLs from Steam API in batches
+    def fetch_game_image(appid):
+        try:
+            url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
+            response = requests.get(url, timeout=10)
+            if response.status_code == 200:
+                data = response.json()
+                if data.get(appid, {}).get("success", False):
+                    game_data = data[appid]["data"]
+                    # Try multiple image fields in order of preference
+                    for image_field in [
+                        "header_image",
+                        "capsule_image",
+                        "capsule_imagev5",
+                        "background",
+                    ]:
+                        if image_field in game_data and game_data[image_field]:
+                            return {"appid": appid, "image_url": game_data[image_field]}
+        except Exception as e:
+            print(f"Error fetching data for appid {appid}: {e}")
+        return None
+
+    # Use threading to speed up API calls
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(executor.map(fetch_game_image, appids))
+
+    # Update games_dict with image URLs
+    for result in results:
+        if result:
+            for game_name, game_data in games_dict.items():
+                if game_data["appid"] == result["appid"]:
+                    games_dict[game_name]["image_url"] = result["image_url"]
+                    break
+    return {
+        game_name: {"appid": data["appid"], "image_url": data["image_url"]}
+        for game_name, data in games_dict.items()
+    }
+
+
+def set_cursor_size(size):
+    """Set cursor size using gsettings."""
+    subprocess.run(
+        ["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", str(size)]
+    )
+
+
+# Only the gsettings fallback needs this: jff's `cursor-size` ignores a size that is in use already.
+cursor_enlarged = False
+
+
+def reset_cursor_size():
+    """Back to the normal cursor size: jff's `cursor-size reset`, gsettings for a jff without it."""
+    global cursor_enlarged
+    cursor_enlarged = False
+    try:
+        jff.reset_cursor_size()
+    except JffError:
+        set_cursor_size(DEFAULT_CURSOR_SIZE)
+
+
+def schedule_cursor_reset():
+    """Cancel any pending reset and schedule a new one."""
+    global reset_timer
+
+    # Cancel previous timer (if active)
+    if reset_timer:
+        reset_timer.cancel()
+
+    # Schedule new reset
+    reset_timer = threading.Timer(RESET_DELAY_SECONDS, reset_cursor_size)
+    reset_timer.start()
+
+
+def enlarge_cursor():
+    """Make the cursor big for a while (until it rests for RESET_DELAY_SECONDS).
+
+    jff draws the cursor, so `cursor-size set` is asked first. A jff without that command
+    (older than the patch) gets the old gsettings way, which only runs when the cursor is not
+    big already because it is slow.
+    """
+    global cursor_enlarged
+    try:
+        jff.set_cursor_size(TEMPORARY_CURSOR_SIZE)
+    except JffError:
+        if not cursor_enlarged:
+            cursor_enlarged = True
+            set_cursor_size(TEMPORARY_CURSOR_SIZE)
+    schedule_cursor_reset()
+
+
+def get_local_ip():
+    try:
+        # Get all network interfaces
+        interfaces = netifaces.interfaces()
+        for interface in interfaces:
+            # Skip common VPN interface names (adjust as needed)
+            if "tun" in interface or "tap" in interface or "vpn" in interface.lower():
+                continue  # Skip VPN interfaces
+
+            # Get addresses for the interface
+            addresses = netifaces.ifaddresses(interface)
+            if netifaces.AF_INET in addresses:
+                for link in addresses[netifaces.AF_INET]:
+                    ip = link["addr"]
+                    if not ip.startswith("127."):  # Skip loopback addresses
+                        return ip
+        return None
+    except Exception as e:
+        print(f"Error retrieving local IP: {e}")
+        return None
+
+
+def get_local_network_range():
+    local_ip = get_local_ip()
+    if not local_ip:
+        return None
+
+    netmask = "255.255.255.0"  # Assuming a common local netmask
+    ip_bin = struct.unpack(">I", socket.inet_aton(local_ip))[0]
+    netmask_bin = struct.unpack(">I", socket.inet_aton(netmask))[0]
+    network_bin = ip_bin & netmask_bin
+    network_address = socket.inet_ntoa(struct.pack(">I", network_bin))
+    cidr_prefix = bin(netmask_bin).count("1")
+    return f"{network_address}/{cidr_prefix}"
+
+
+if not local_network_range:
+    local_network_range = get_local_network_range()
+
+# You can allow more than one range. Use the list format: [local_network_range, "192.168.1.0/24"]
+ALLOWED_IP_RANGES = [local_network_range]
+
+# Check if IP is within allowed range
+
+
+def ip_in_allowed_range(ip):
+    return any(
+        ipaddress.ip_address(ip) in ipaddress.ip_network(range)
+        for range in ALLOWED_IP_RANGES
+    )
+
+
+def get_domain_name(url):
+    extracted = tldextract.extract(url)
+    return f"{extracted.domain}"
+
+
+def focus_if_already_open(streaming):
+    streaming = get_domain_name(streaming)
+    if streaming == "paramountplus":
+        streaming = "paramount"
+    print(streaming)
+    for view in jff.views():
+        title = (view["title"] or "").lower()
+        if len(title.split()) <= 1:
+            continue
+        app_id = view["app_id"] or ""
+        if "microsoft-edge" in app_id.lower() and streaming in title:
+            jff.focus(view["id"])
+            jff.fullscreen(view["id"])
+            return True
+    return False
+
+
+class VolumeControl:
+    def __init__(self):
+        self.volume_step = 25  # Volume change step in percentage
+        self.max_volume = 200  # Maximum volume level
+        self.min_volume = 0  # Minimum volume level
+
+    def _get_current_volume(self):
+        """Get the current volume percentage."""
+        result = subprocess.run(
+            ["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+            capture_output=True,
+            text=True,
+        )
+        # Extract the volume percentage from the output
+        volume_line = result.stdout.splitlines()[0]
+        volume_percent = int(volume_line.split("/")[1].strip().replace("%", ""))
+        return volume_percent
+
+    def _set_volume(self, volume):
+        """Set the volume to a specific percentage."""
+        subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{volume}%"])
+
+    def volup(self):
+        """Increase the volume by the volume step."""
+        current_volume = self._get_current_volume()
+        new_volume = min(self.max_volume, current_volume + self.volume_step)
+        self._set_volume(new_volume)
+        print(f"Volume increased to {new_volume}%")
+
+    def voldown(self):
+        """Decrease the volume by the volume step."""
+        current_volume = self._get_current_volume()
+        new_volume = max(self.min_volume, current_volume - self.volume_step)
+        self._set_volume(new_volume)
+        print(f"Volume decreased to {new_volume}%")
+
+
+SCRIPTS_DIR = os.path.join(os.path.dirname(__file__), "scripts")
+
+
+def get_icon_path(icon_name, size=64):
+    """Get the full path of an icon from its name in GTK4."""
+    try:
+        display = Gdk.Display.get_default()
+        theme = Gtk.IconTheme.get_for_display(display)
+
+        # Handle both string names and Gio.ThemedIcon objects
+        if isinstance(icon_name, Gio.ThemedIcon):
+            icon = icon_name
+        else:
+            icon = Gio.ThemedIcon.new(icon_name)
+
+        paintable = theme.lookup_by_gicon(
+            icon=icon,
+            size=size,
+            scale=1,
+            direction=Gtk.TextDirection.LTR,
+            flags=Gtk.IconLookupFlags.FORCE_REGULAR,
+        )
+
+        if paintable:
+            icon_file = paintable.get_file()
+            if icon_file:
+                return icon_file.get_path()
+
+        # Fallback to manual search
+        for theme_dir in theme.get_search_path():
+            for ext in ["png", "svg"]:
+                paths_to_try = [
+                    f"{icon_name}.{ext}",
+                    f"{size}x{size}/apps/{icon_name}.{ext}",
+                    f"scalable/apps/{icon_name}.{ext}",
+                ]
+                for rel_path in paths_to_try:
+                    full_path = os.path.join(theme_dir, rel_path)
+                    if os.path.exists(full_path):
+                        return full_path
+
+        return None
+
+    except Exception as e:
+        print(f"Error in get_icon_path: {e}")
+        return None
+
+
+def load_icon_to_pixbuf(file_path):
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(file_path)
+        return pixbuf
+    except Exception as e:
+        print(f"Error loading icon: {e}")
+        return None
+
+
+def pixbuf_to_response(pixbuf):
+    try:
+        success, buffer = pixbuf.save_to_bufferv("png", [], [])
+        if success:
+            return Response(buffer, content_type="image/png")
+    except Exception as e:
+        print(f"Error converting pixbuf to response: {e}")
+    return None
+
+
+@app.route("/app_icon/<icon_name>")
+async def app_icon(icon_name):
+    try:
+        # Handle ThemedIcon objects
+        if icon_name.startswith("GThemedIcon") or icon_name.startswith("ThemedIcon"):
+            icon_names = []
+            if "icon-names=" in icon_name:
+                start = icon_name.find("icon-names=") + len("icon-names=")
+                end = icon_name.find("]", start)
+                icon_names = [
+                    n.strip().strip("'\"") for n in icon_name[start:end].split(",")
+                ]
+
+            for name in icon_names:
+                path = get_icon_path(name)
+                if path:
+                    pixbuf = load_icon_to_pixbuf(path)
+                    if pixbuf:
+                        response = pixbuf_to_response(pixbuf)
+                        if response:
+                            return response
+
+            icon_name = icon_names[0] if icon_names else "application-x-executable"
+
+        # Regular icon lookup
+        path = get_icon_path(icon_name)
+        if path:
+            pixbuf = load_icon_to_pixbuf(path)
+            if pixbuf:
+                response = pixbuf_to_response(pixbuf)
+                if response:
+                    return response
+
+        # Fallback SVG (same as before)
+        fallback_svg = f"""
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <rect width="100" height="100" fill="#333130"/>
+            <rect x="10" y="10" width="80" height="80" rx="15" fill="#458588"/>
+            <text x="50" y="65" font-family="Arial" font-size="50" 
+                  fill="#ebdbb2" text-anchor="middle">{icon_name[0].upper() if icon_name else "?"}</text>
+        </svg>
+        """
+        return Response(fallback_svg, content_type="image/svg+xml")
+
+    except Exception as e:
+        print(f"Error in app_icon endpoint: {e}")
+        return Response(status=404)
+
+
+@app.route("/launch_app", methods=["POST"])
+async def launch_app():
+    try:
+        data = await request.get_json()
+        command = data.get("command")
+
+        if not command:
+            return jsonify({"error": "No command provided"}), 400
+
+        # Remove .desktop extension if present
+        if command.endswith(".desktop"):
+            command = command[:-8]  # Remove '.desktop' suffix
+
+        try:
+            # First try gtk-launch
+            subprocess.Popen(["gtk-launch", command])
+            return jsonify({"status": "success", "method": "gtk-launch"})
+        except Exception as e:
+            print(f"gtk-launch failed: {e}")
+            # Fallback to default application launch
+            app_info = Gio.DesktopAppInfo.new(command + ".desktop")
+            if app_info:
+                app_info.launch()
+                return jsonify({"status": "success", "method": "desktop-app-info"})
+            return jsonify({"error": "Failed to launch application"}), 500
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# Add this before_request handler
+
+
+@app.before_request
+async def check_auth():
+    # the app's icons and lists come over HTTP: every route needs the token,
+    # except the one icon the menu loads from /static
+    if request.path.startswith("/static/") or token_ok(request.headers):
+        return
+    return jsonify({"error": "unauthorized"}), 401
+
+
+@app.before_websocket
+async def check_ws_auth():
+    # before_request does not run for websockets: without this /ws was open to the whole subnet
+    if token_ok(websocket.headers):
+        return
+    abort(401)
+
+
+@app.route("/scripts")
+def list_scripts():
+    scripts = []
+    for filename in os.listdir(SCRIPTS_DIR):
+        if filename.endswith(".py"):
+            script_path = os.path.join(SCRIPTS_DIR, filename)
+            with open(script_path, "r") as file:
+                content = file.read()
+                # Extract the label from the template
+                label_match = re.search(r"LABEL:\s*(.*)", content)
+                label = (
+                    label_match.group(1).strip()
+                    if label_match
+                    else filename.replace(".py", "")
+                )
+                scripts.append({"filename": filename, "label": label})
+    return scripts
+
+
+# Route to serve the commands.html page
+
+
+# Route to display Steam games
+
+
+@app.route("/api/menu")
+async def api_menu():
+    """The cards of menu.json (name, icon, url, position) for the app's menu screen."""
+    try:
+        cards = json.loads(MENU_FILE.read_text())
+    except (OSError, ValueError) as e:
+        print(f"menu.json could not be read: {e}")
+        return jsonify([])
+    cards = [c for c in cards if c.get("name") and c.get("icon") and c.get("url")]
+    cards.sort(
+        key=lambda c: c["position"]
+        if isinstance(c.get("position"), int)
+        else float("inf")
+    )
+    return jsonify(cards)
+
+
+@app.route("/api/apps")
+async def api_apps():
+    """Installed desktop apps as JSON: name, desktop file (command) and icon name."""
+    found = []
+    for app_info in Gio.AppInfo.get_all():
+        if not app_info.should_show():
+            continue
+        icon = app_info.get_icon()
+        names = icon.get_names() if hasattr(icon, "get_names") else None
+        found.append(
+            {
+                "name": app_info.get_name(),
+                "command": app_info.get_id(),
+                "icon": (names or ["application-default-icon"])[0],
+            }
+        )
+    found.sort(key=lambda a: a["name"].lower())
+    return jsonify(found)
+
+
+@app.route("/api/steam")
+async def api_steam():
+    """Installed Steam games as JSON: name, appid, image_url (may be null)."""
+    loop = asyncio.get_running_loop()
+    games = await loop.run_in_executor(None, get_steam_installed_games)
+    return jsonify(
+        [
+            {"name": name, "appid": game["appid"], "image_url": game["image_url"]}
+            for name, game in sorted((games or {}).items())
+        ]
+    )
+
+
+# --- monitors: switch one off while you watch something on another -------------------------
+
+MONITOR_NAME = re.compile(r"^[A-Za-z0-9_.:+@-]{1,64}$")
+DRM_SYSFS = Path("/sys/class/drm")
+# monitors this server switched off, by plain name (DP-1), with the name jff knew them by
+switched_off = {}
+
+
+def plain_monitor_name(name):
+    """card1-DP-1 -> DP-1: the DRM connector name without the card."""
+    return re.sub(r"^card\d+-", "", name)
+
+
+def list_monitors():
+    """The monitors jff lights, then the connected ones that are off (blocking: run in a thread)."""
+    monitors = []
+    for output in jff.outputs():
+        name = output.get("name") or output.get("output")
+        if not name or str(name).startswith("TRANSIENT"):
+            continue  # virtual monitors cannot be switched
+        monitors.append(
+            {
+                "name": name,
+                "width": output.get("width"),
+                "height": output.get("height"),
+                "enabled": True,
+            }
+        )
+    lit = {plain_monitor_name(m["name"]) for m in monitors}
+    # a monitor that is off is not in jff's list any more: ask the kernel what is plugged in
+    off = set(switched_off)
+    try:
+        for status in DRM_SYSFS.glob("card*-*/status"):
+            if status.read_text().strip() == "connected":
+                off.add(plain_monitor_name(status.parent.name))
+    except OSError:
+        pass
+    for plain in sorted(off - lit):
+        monitors.append(
+            {
+                "name": switched_off.get(plain, plain),
+                "width": None,
+                "height": None,
+                "enabled": False,
+            }
+        )
+    return monitors
+
+
+@app.route("/api/monitors")
+async def api_monitors():
+    """Every monitor with whether jff lights it, for the app's Monitors screen."""
+    try:
+        return jsonify(
+            await asyncio.get_running_loop().run_in_executor(None, list_monitors)
+        )
+    except JffError as e:
+        return jsonify({"error": str(e)}), 502
+
+
+@app.route("/api/monitors/<name>/<op>", methods=["POST"])
+async def api_monitor_switch(name, op):
+    """Switch a monitor on, off or toggle it (jff's `output on|off|toggle`)."""
+    if op not in ("on", "off", "toggle") or not MONITOR_NAME.match(name):
+        return jsonify({"error": "bad monitor or operation"}), 400
+    try:
+        reply = await asyncio.get_running_loop().run_in_executor(
+            None, jff.output_enable, op, name
+        )
+    except JffError as e:
+        return jsonify({"error": str(e)}), 409
+    enabled = bool(reply.get("enabled"))
+    if enabled:
+        switched_off.pop(plain_monitor_name(name), None)
+    else:
+        switched_off[plain_monitor_name(name)] = name
+    return jsonify({"name": name, "enabled": enabled})
+
+
+# --- dragging windows: hold a modifier and the left button while the pointer moves --------------
+
+DRAG_MODIFIERS = ("super", "alt", "ctrl", "shift")
+DRAG_IDLE_SECONDS = (
+    30  # a drag nobody moves is let go (the phone may be gone without a goodbye)
+)
+drag_modifier = (
+    None  # the modifier that is held down right now, None when no drag is going
+)
+
+
+def _drag_press(modifier):
+    # jff refuses to hold what is already held (a drag left over from a crashed server, say), and
+    # both releases are safe to run when nothing is held
+    jff.click_release("left")
+    jff.release_key(modifier)
+    jff.hold_key(modifier)
+    try:
+        jff.click_hold("left")
+    except Exception:
+        jff.release_key(modifier)
+        raise
+
+
+def _drag_release(modifier):
+    # the button first (the window drops), then the modifier, the modifier is let go even if jff
+    # refuses the button
+    try:
+        jff.click_release("left")
+    finally:
+        jff.release_key(modifier)
+
+
+async def start_drag(modifier):
+    global drag_modifier
+    if modifier not in DRAG_MODIFIERS:
+        raise ValueError(f"modifier must be one of {', '.join(DRAG_MODIFIERS)}")
+    if drag_modifier is not None:
+        await stop_drag()
+    await (
+        mover.idle()
+    )  # the pointer has to be where the user left it before the button goes down
+    await asyncio.get_running_loop().run_in_executor(None, _drag_press, modifier)
+    drag_modifier = modifier
+    mover.last_move = time.monotonic()
+    asyncio.ensure_future(_drag_watchdog())
+
+
+async def stop_drag():
+    """Drop the window: wait for the last pointer move, then let go of the button and the modifier."""
+    global drag_modifier
+    modifier, drag_modifier = drag_modifier, None
+    if modifier is None:
+        return
+    try:
+        await mover.idle()  # the window ends where the last move put the pointer
+    finally:
+        await asyncio.get_running_loop().run_in_executor(None, _drag_release, modifier)
+
+
+async def _drag_watchdog():
+    while drag_modifier is not None:
+        await asyncio.sleep(2)
+        if (
+            drag_modifier is not None
+            and time.monotonic() - mover.last_move > DRAG_IDLE_SECONDS
+        ):
+            print("drag: the pointer did not move for a while, letting go")
+            try:
+                await stop_drag()
+            except Exception as e:
+                print(f"drag: could not let go: {e}")
+            return
+
+
+@app.websocket("/ws")
+async def handle_client():
+    try:
+        await websocket_session()
+    finally:
+        # a phone that leaves mid-drag (screen off, wifi gone) must not leave keys held down
+        if drag_modifier is not None:
+            try:
+                await stop_drag()
+            except Exception as e:
+                print(f"drag: could not let go: {e}")
+
+
+async def websocket_session():
+    client_ip = websocket.remote_addr
+
+    # close the connection if the ip isn't whitin the allowed range
+    if not ip_in_allowed_range(client_ip):
+        await websocket.close(code=1000)
+        return
+
+    while True:
+        try:
+            # Receive a message from the WebSocket client
+            message = await websocket.receive()
+            # move_cursor and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
+            if (
+                '"move_cursor"' not in message
+                and '"get_cursor_position"' not in message
+            ):
+                print(f"Received message: {message}")
+
+            try:
+                data = json.loads(message)
+                command = data.get("command")
+                args = data.get("args", [])
+
+                if command is None:
+                    await websocket.send(json.dumps({"error": "Command not specified"}))
+                    continue
+
+                # Handle the get_cursor_position command
+                if command == "get_cursor_position":
+                    # ["quiet"]: the air mouse polls this a few times a second, so no cursor enlarging
+                    if "quiet" not in args:
+                        # gsettings is slow: keep it off the event loop
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, enlarge_cursor
+                        )
+                    try:
+                        await mover.idle()  # the answer has to include the moves still on their way to jff
+                        cursor_position = list(jff.cursor_position())
+                        await websocket.send(json.dumps(cursor_position))
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {"error": f"Failed to get cursor position: {str(e)}"}
+                            )
+                        )
+                    continue
+
+                # Handle the move_cursor command
+                if command == "move_cursor":
+                    if len(args) != 2:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for move_cursor"})
+                        )
+                        continue
+                    try:
+                        x, y = args
+                        # no reply on success: it is sent ~100 times a second, only the newest goes to jff
+                        mover.move(x, y)
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to move cursor: {str(e)}"})
+                        )
+                    continue
+
+                # Handle the press_key command
+                if command == "press_key":
+                    if len(args) != 1:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for press_key"})
+                        )
+                        continue
+                    try:
+                        key = args[0]
+                        keys.press_key(key)
+                        await websocket.send(
+                            json.dumps({"status": f"Key pressed: {key}"})
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to press key: {str(e)}"})
+                        )
+                    continue
+
+                # set window fullscreen
+                if command == "set_fullscreen":
+                    focused = jff.focused()
+                    if focused:
+                        jff.fullscreen(focused["id"])
+                    continue
+
+                if command == "overview":
+                    try:
+                        jff.toggle_overview()
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to open the overview: {e}"})
+                        )
+                    continue
+
+                # Handle the execute_script command
+                if command == "execute_script":
+                    script = args[0] if args else None
+                    if not script:
+                        await websocket.send(
+                            json.dumps({"error": "Script not specified"})
+                        )
+                        continue
+
+                    script_path = os.path.join(SCRIPTS_DIR, script)
+
+                    if not os.path.exists(script_path):
+                        await websocket.send(json.dumps({"error": "Script not found"}))
+                        continue
+
+                    try:
+                        # Execute the script
+                        subprocess.Popen(
+                            ["python", script_path]
+                        )  # Runs in background automatically
+                        await websocket.send(
+                            json.dumps({"message": f"Executed script: {script}"})
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to execute script: {str(e)}"})
+                        )
+                    continue
+
+                if command == "open_steam_game":
+                    focused = jff.focused()
+                    if focused:
+                        jff.close(focused["id"])
+                    app_id = args[0] if args else None
+                    if app_id:
+                        launch_steam_game_hidden(app_id)
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "status": "success",
+                                    "message": f"Launching Steam game {app_id}",
+                                }
+                            )
+                        )
+                    continue
+
+                # Handle the upload_file command
+                if command == "upload_file":
+                    if not args or "filename" not in args or "file_data" not in args:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for upload_file"})
+                        )
+                        continue
+
+                    filename = args["filename"]
+                    file_data = args["file_data"]
+
+                    try:
+                        # Decode the base64 file data
+                        file_bytes = base64.b64decode(file_data)
+                        file_path = os.path.join(UPLOAD_DIR, filename)
+
+                        # Save the file to the upload directory
+                        with open(file_path, "wb") as file:
+                            file.write(file_bytes)
+
+                        await websocket.send(
+                            json.dumps(
+                                {"message": f"File uploaded successfully: {filename}"}
+                            )
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to upload file: {str(e)}"})
+                        )
+                    continue
+
+                if command == "close_view":
+                    try:
+                        # no ID: jff closes the window that has the keyboard
+                        jff.close()
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {"error": f"Failed to close the window: {str(e)}"}
+                            )
+                        )
+                    continue
+
+                if command == "open_url":
+                    if len(args) != 1:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for open_url"})
+                        )
+                        continue
+                    url = args[0]
+                    already_open = focus_if_already_open(url)
+                    if already_open:
+                        continue
+                    if not already_open:
+                        try:
+                            edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
+                            if shutil.which("mullvad-exclude"):
+                                edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland mullvad-exclude microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
+                            jff.spawn_sh(f"killall -9 msedge; {edge}")
+                            await asyncio.sleep(2)
+                            focused = jff.focused()
+                            if focused:
+                                jff.fullscreen(focused["id"])
+                            await websocket.send(
+                                json.dumps({"status": f"Opened URL: {url}"})
+                            )
+                        except Exception as e:
+                            await websocket.send(
+                                json.dumps({"error": f"Failed to open URL: {str(e)}"})
+                            )
+                        continue
+
+                if command == "open_custom_url":
+                    if len(args) != 1:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for open_url"})
+                        )
+                        continue
+                    url = args[0]
+                    try:
+                        edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
+                        if shutil.which("mullvad-exclude"):
+                            edge = f"XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland mullvad-exclude microsoft-edge-stable --enable-features=UseOzonePlatform --ozone-platform=wayland --gtk-version=4 --app={url}"
+                        jff.spawn_sh(f"killall -9 msedge; {edge}")
+                        await asyncio.sleep(2)
+                        focused = jff.focused()
+                        if focused:
+                            jff.fullscreen(focused["id"])
+                        await websocket.send(
+                            json.dumps({"status": f"Opened URL: {url}"})
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to open URL: {str(e)}"})
+                        )
+                    continue
+
+                # In the WebSocket handler section of jfremote.py
+                if command == "get_config_value":
+                    try:
+                        # Load the config file
+                        config = {}
+                        for config_path in config_paths:
+                            try:
+                                with open(config_path, "rb") as f:
+                                    config = tomllib.load(f)
+                                break
+                            except FileNotFoundError:
+                                continue
+
+                        # Send back the relevant values
+                        response = {
+                            "touchpad_speed": config.get("touchpad_speed"),
+                            "scroll_speed": config.get("scroll_speed"),
+                        }
+                        await websocket.send(json.dumps(response))
+                    except Exception as e:
+                        await websocket.send(json.dumps({"error": str(e)}))
+                    continue
+
+                # Mouse wheel through jff's `scroll DIRECTION N`: args are [direction, notches]
+                if command == "scroll":
+                    try:
+                        direction = args[0]
+                        notches = int(args[1]) if len(args) > 1 else 1
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, jff.scroll, direction, notches
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to scroll: {str(e)}"})
+                        )
+                    continue
+
+                # Window drag: hold [modifier] + left button, the pointer moves with move_cursor
+                if command == "drag_start":
+                    try:
+                        modifier = args[0] if args else "super"
+                        await start_drag(modifier)
+                        await websocket.send(
+                            json.dumps({"status": f"Dragging ({modifier})"})
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to start the drag: {str(e)}"})
+                        )
+                    continue
+
+                if command == "drag_stop":
+                    try:
+                        await stop_drag()
+                        await websocket.send(json.dumps({"status": "Dropped"}))
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to let go: {str(e)}"})
+                        )
+                    continue
+
+                # Handle the click_button command
+                if command == "click_button":
+                    if len(args) != 2:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for click_button"})
+                        )
+                        continue
+                    try:
+                        button, action = args
+                        if action == "full" and button in JFF_CLICKS:
+                            jff.click(JFF_CLICKS[button])
+                        else:
+                            keys.click(button, action)
+                        await websocket.send(
+                            json.dumps(
+                                {"status": f"Button clicked: {button} ({action})"}
+                            )
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to click button: {str(e)}"})
+                        )
+                    continue
+
+                if command == "volup":
+                    VolumeControl().volup()
+                    continue
+                if command == "voldown":
+                    VolumeControl().voldown()
+                    continue
+
+                await websocket.send(
+                    json.dumps({"error": f"Unknown command: {command}"})
+                )
+
+            except json.JSONDecodeError as e:
+                await websocket.send(json.dumps({"error": f"Invalid JSON: {str(e)}"}))
+
+        except Exception as e:
+            print(f"WebSocket error: {e}")
+            await websocket.close(code=1000)
+            break
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=jfremote_port)

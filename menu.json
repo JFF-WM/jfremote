@@ -1,0 +1,54 @@
+[
+  {
+    "name": "Commands",
+    "icon": "/static/icons/commands.svg",
+    "url": "/commands",
+    "position": 2
+  },
+  {
+    "name": "Steam",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/c/c1/Steam_Logo.png",
+    "url": "/steam",
+    "position": 3
+  },
+  {
+    "name": "Amazon Prime Video",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/c/c7/Primevideo2024.png",
+    "url": "https://www.primevideo.com"
+  },
+  {
+    "name": "Apple TV+",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/3/37/Apple_TV%2B_logo.png",
+    "url": "https://tv.apple.com"
+  },
+  {
+    "name": "Crunchyroll",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/d/de/Crunchyroll_logo_2024.png",
+    "url": "https://www.crunchyroll.com"
+  },
+  {
+    "name": "Max",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/7/75/Max_logo_2025.png",
+    "url": "https://play.max.com"
+  },
+  {
+    "name": "Netflix",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/0/08/Netflix_2015_logo.svg",
+    "url": "https://www.netflix.com"
+  },
+  {
+    "name": "Paramount+",
+    "icon": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ea/Paramount%2B_logo.png/3840px-Paramount%2B_logo.png",
+    "url": "https://www.paramountplus.com"
+  },
+  {
+    "name": "Twitch",
+    "icon": "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/ce/Twitch_logo_2019.svg/1280px-Twitch_logo_2019.svg.png",
+    "url": "https://www.twitch.tv"
+  },
+  {
+    "name": "YouTube",
+    "icon": "https://upload.wikimedia.org/wikipedia/commons/2/20/YouTube_2024.svg",
+    "url": "https://www.youtube.com"
+  }
+]
