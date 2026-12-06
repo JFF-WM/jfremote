@@ -533,6 +533,36 @@ def clipboard_write(text):
         raise RuntimeError("wl-clipboard is not installed (wl-copy)") from None
 
 
+TYPE_TEXT_MAX_CHARS = 2000
+TERMINAL_APPS = ("foot", "kitty", "alacritty", "wezterm", "konsole", "xterm", "terminal", "ghostty")
+
+
+def type_text(text):
+    """Types text that has characters with no key on a US layout (accents, emoji, dictation).
+
+    Puts it on the clipboard, pastes it, then puts back the text that was there (an empty or
+    non-text clipboard is left alone). Terminals paste with Ctrl+Shift+V. Blocking: run in a thread.
+    """
+    previous = ""
+    try:
+        previous = clipboard_read()
+    except Exception:
+        pass
+    clipboard_write(text)
+    time.sleep(0.08)
+    terminal = False
+    try:
+        focused = jff.focused() or {}
+        app_id = (focused.get("app_id") or "").lower()
+        terminal = any(name in app_id for name in TERMINAL_APPS)
+    except Exception:
+        pass
+    keys.press_key("C-S-KEY_V" if terminal else "C-KEY_V")
+    time.sleep(0.25)  # the target app reads the clipboard after the key arrives
+    if previous:
+        clipboard_write(previous)
+
+
 class VolumeControl:
     def __init__(self):
         self.volume_step = 25  # Volume change step in percentage
@@ -1248,11 +1278,12 @@ async def websocket_session():
                 await websocket.close(code=1008)
                 break
             # move_cursor and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
-            # set_clipboard carries what was copied: it must not end up in the log
+            # set_clipboard and type_text carry what was copied or dictated: it must not end up in the log
             if (
                 '"move_cursor"' not in message
                 and '"get_cursor_position"' not in message
                 and '"set_clipboard"' not in message
+                and '"type_text"' not in message
             ):
                 print(f"Received message: {message}")
 
@@ -1337,6 +1368,24 @@ async def websocket_session():
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to move cursor: {str(e)}"})
+                        )
+                    continue
+
+                # Text with characters that have no key (accents, emoji): pasted, see type_text
+                if command == "type_text":
+                    text = args[0] if args else None
+                    if not isinstance(text, str) or not text or len(text) > TYPE_TEXT_MAX_CHARS:
+                        await websocket.send(
+                            json.dumps({"error": "Text missing or over 2000 characters"})
+                        )
+                        continue
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, type_text, text
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to type the text: {str(e)}"})
                         )
                     continue
 
