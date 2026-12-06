@@ -498,6 +498,41 @@ def focus_if_already_open(streaming):
     return False
 
 
+# --- clipboard: text both ways, through wl-clipboard (jff keeps its history of what is copied) ---
+
+CLIPBOARD_MAX_BYTES = 1024 * 1024
+
+
+def clipboard_read():
+    """The text on the PC's clipboard ("" when it is empty or not text). Blocking: run in a thread."""
+    try:
+        result = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", "text"],
+            capture_output=True,
+            timeout=3,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("wl-clipboard is not installed (wl-paste)") from None
+    if result.returncode != 0:
+        return ""  # wl-paste fails when nothing, or nothing textual, is copied
+    return result.stdout[:CLIPBOARD_MAX_BYTES].decode("utf-8", errors="replace")
+
+
+def clipboard_write(text):
+    """Puts text on the PC's clipboard. Blocking: run in a thread."""
+    try:
+        subprocess.run(
+            ["wl-copy"],
+            input=text.encode(),
+            stdout=subprocess.DEVNULL,  # wl-copy stays behind to serve the text: do not wait for its pipes
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("wl-clipboard is not installed (wl-copy)") from None
+
+
 class VolumeControl:
     def __init__(self):
         self.volume_step = 25  # Volume change step in percentage
@@ -1213,9 +1248,11 @@ async def websocket_session():
                 await websocket.close(code=1008)
                 break
             # move_cursor and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
+            # set_clipboard carries what was copied: it must not end up in the log
             if (
                 '"move_cursor"' not in message
                 and '"get_cursor_position"' not in message
+                and '"set_clipboard"' not in message
             ):
                 print(f"Received message: {message}")
 
@@ -1244,6 +1281,44 @@ async def websocket_session():
                         await websocket.send(
                             json.dumps(
                                 {"error": f"Failed to get cursor position: {str(e)}"}
+                            )
+                        )
+                    continue
+
+                # The PC's clipboard text to the phone
+                if command == "get_clipboard":
+                    try:
+                        text = await asyncio.get_running_loop().run_in_executor(
+                            None, clipboard_read
+                        )
+                        await websocket.send(json.dumps({"clipboard": text}))
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {"error": f"Failed to read the clipboard: {str(e)}"}
+                            )
+                        )
+                    continue
+
+                # The phone's clipboard text to the PC
+                if command == "set_clipboard":
+                    text = args[0] if args else None
+                    if not isinstance(text, str) or len(text.encode()) > CLIPBOARD_MAX_BYTES:
+                        await websocket.send(
+                            json.dumps({"error": "Clipboard text missing or over 1 MB"})
+                        )
+                        continue
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, clipboard_write, text
+                        )
+                        await websocket.send(
+                            json.dumps({"message": "Clipboard sent to the PC"})
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {"error": f"Failed to set the clipboard: {str(e)}"}
                             )
                         )
                     continue
