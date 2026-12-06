@@ -11,7 +11,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
 - Windows for the app: `GET /api/windows`, `POST /api/windows/<id>/focus`, and `/ws/windows`, which streams the window list and live thumbnails (jff's `window-thumbnail`, sent as JPEG) only while a client keeps it open.
-- Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files into `~/Downloads`.
+- Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files from the phone (the share sheet, the Commands screen) into `~/Downloads`, or the folder set in the app or by `upload_dir`.
 
 ## Setup
 
@@ -46,6 +46,8 @@ refuses phones outside `local_network_range`.
 | `local_network_range`            | networks allowed on the websocket                     |
 | `temporary_cursor_size`          | cursor size while you move the pointer from the phone |
 | `touchpad_speed`, `scroll_speed` | sent to the app                                       |
+| `upload_dir`                     | folder for files sent from the phone (default `~/Downloads`; the app's Settings can choose another) |
+| `upload_roots`                   | the only places a phone may write files in, the folder it chooses included (default `["~"]`) |
 
 ## Menu cards
 

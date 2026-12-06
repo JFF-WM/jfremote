@@ -563,6 +563,46 @@ def type_text(text):
         clipboard_write(previous)
 
 
+def upload_directory(folder=None):
+    """The folder a received file goes to, created when missing.
+
+    The phone's own choice wins (Settings > folder on the PC), then `upload_dir` of the ini, then
+    ~/Downloads. A relative path is inside the home folder. Only folders inside `upload_roots` of the
+    ini (default: the home folder) are accepted, so a paired phone cannot write anywhere else.
+    """
+    wanted = (folder or "").strip() or str(INI.get("upload_dir") or "").strip() or UPLOAD_DIR
+    wanted = os.path.expanduser(wanted)
+    if not os.path.isabs(wanted):
+        wanted = os.path.join(os.path.expanduser("~"), wanted)
+    path = os.path.realpath(wanted)  # also resolves symlinks, so none can lead out of the roots
+    roots = INI.get("upload_roots", ["~"])
+    if isinstance(roots, str):
+        roots = [roots]
+    roots = [os.path.realpath(os.path.expanduser(str(r))) for r in roots if str(r).strip()]
+    if not any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+        raise ValueError(f"{path} is outside the folders this PC accepts files in ({', '.join(roots)})")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def save_upload(folder, filename, file_bytes):
+    """Writes a received file without replacing one that exists (a second shot.png becomes shot (1).png).
+
+    Returns (name it was saved as, folder). Blocking: run in a thread.
+    """
+    directory = upload_directory(folder)
+    stem, ext = os.path.splitext(filename)
+    candidate, n = filename, 0
+    while True:
+        try:
+            with open(os.path.join(directory, candidate), "xb") as file:
+                file.write(file_bytes)
+            return candidate, directory
+        except FileExistsError:
+            n += 1
+            candidate = f"{stem} ({n}){ext}"
+
+
 class VolumeControl:
     def __init__(self):
         self.volume_step = 25  # Volume change step in percentage
@@ -1480,23 +1520,26 @@ async def websocket_session():
                         continue
 
                     try:
-                        # only the plain file name counts: no folder, no ".." can take it out of UPLOAD_DIR
+                        # only the plain file name counts: no folder, no ".." can take it out of the upload folder
                         filename = security.safe_filename(args["filename"])
                         if filename is None:
                             raise ValueError("invalid file name")
-                        file_data = args["file_data"]
+                        folder = args.get("folder") or ""
+                        if not isinstance(folder, str):
+                            raise ValueError("invalid folder")
 
-                        # Decode the base64 file data
-                        file_bytes = base64.b64decode(file_data)
-                        file_path = os.path.join(UPLOAD_DIR, filename)
+                        # Decode the base64 file data and write it, off the event loop (it can be 10 MB)
+                        def store():
+                            file_bytes = base64.b64decode(args["file_data"])
+                            return save_upload(folder, filename, file_bytes)
 
-                        # Save the file to the upload directory
-                        with open(file_path, "wb") as file:
-                            file.write(file_bytes)
+                        saved, directory = await asyncio.get_running_loop().run_in_executor(
+                            None, store
+                        )
 
                         await websocket.send(
                             json.dumps(
-                                {"message": f"File uploaded successfully: {filename}"}
+                                {"message": f"File uploaded successfully: {saved} (in {directory})"}
                             )
                         )
                     except Exception as e:
