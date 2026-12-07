@@ -6,7 +6,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 
 ## What it does
 
-- Pointer: move, click, scroll and window drag, through jff's IPC (`jff_ipc.py`).
+- Pointer: move, click, scroll, screen zoom (jff's `zoom` magnifier, the `zoom` command) and window drag, through jff's IPC (`jff_ipc.py`).
 - Keys: typed through a virtual keyboard (`virtual_input.py`, uinput).
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.

@@ -340,6 +340,19 @@ class Jff:
             raise JffError(f"unknown scroll direction {direction!r}")
         return self.request(f"scroll {direction} {max(1, min(int(n), 100))}")
 
+    def zoom(self, percent):
+        """`zoom PERCENT`: the screen magnifier, `10` makes the zoom 10 % bigger, `-10` undoes that exactly.
+
+        PERCENT is a whole number from 1 to 10000, negative to zoom out. Stops at the config's
+        `zoom { max }` and at no zoom. Needs a jff with the `zoom` command; an older one answers
+        with an error (JffError). Returns {"ok": true, "zoom": 120, "max": 2000}: the zoom it is
+        going to, in percent (100 is no zoom).
+        """
+        percent = int(percent)
+        if percent == 0 or abs(percent) > 10000:
+            raise JffError(f"bad zoom percentage {percent!r}")
+        return self.request(f"zoom {percent}")
+
     # held input: a window drag is "hold the modifier, hold the left button, move the pointer"
 
     @staticmethod

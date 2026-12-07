@@ -2347,6 +2347,19 @@ async def websocket_session():
                         )
                     continue
 
+                # Zoom the screen with jff's magnifier: args are [percent], negative to zoom out
+                if command == "zoom":
+                    try:
+                        percent = int(args[0])
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, jff.zoom, percent
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to zoom: {str(e)}"})
+                        )
+                    continue
+
                 # Window drag: hold [modifier] + left button, the pointer moves with move_cursor
                 if command == "drag_start":
                     try:
