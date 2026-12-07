@@ -121,20 +121,28 @@ class Jff:
         self._stream = None
         self._stream_ok = True
         self._stream_lock = threading.Lock()
+        # lag diagnosis: on_timing(kind, lock_wait_ms, call_ms) after every call on the pointer stream
+        self.on_timing = None
 
-    def _stream_call(self, fn):
+    def _stream_call(self, fn, kind="move"):
         """Run `fn(stream)` on the pointer stream and return `(result,)`, None without a stream.
 
         A stream that broke (jff restarted) is opened again once before giving up.
         """
         if not self._stream_ok:
             return None
+        asked = time.monotonic()
         with self._stream_lock:
+            got_lock = time.monotonic()
             for attempt in (1, 2):
                 try:
                     if self._stream is None:
                         self._stream = _PointerStream(self._path or socket_path())
-                    return (fn(self._stream),)
+                    result = (fn(self._stream),)
+                    if self.on_timing is not None:
+                        done = time.monotonic()
+                        self.on_timing(kind, (got_lock - asked) * 1000, (done - got_lock) * 1000)
+                    return result
                 except _NoStream:
                     if self._stream is not None:
                         self._stream.close()
@@ -270,7 +278,7 @@ class Jff:
 
     def barrier(self):
         """Return once jff has handled every move sent so far (it only reads them in order)."""
-        self._stream_call(lambda s: s.position())
+        self._stream_call(lambda s: s.position(), kind="query")
 
     def cursor_known(self):
         """The position tracked without a pointer stream, or None. Never talks to jff."""
@@ -288,6 +296,43 @@ class Jff:
         if not name or any(c.isspace() for c in name):
             raise JffError(f"bad monitor name {name!r}")
         return self.request(f"output {op} {name}")
+
+    def output_scale(self, name):
+        """`output-scale NAME`: the scale a lit monitor is drawn at (1.5 is 150 %).
+
+        Needs a jff with the `output-scale` command; an older one answers with an error
+        (JffError).
+        """
+        return float(self.request(f"output-scale {self._monitor(name)}")["scale"])
+
+    def set_output_scale(self, name, scale):
+        """`output-scale NAME SCALE`: draw a lit monitor at `scale` (0.25 to 10).
+
+        jff does not light the monitor again, so nothing on it moves to another monitor. Lasts
+        until jff reloads its config. Returns the scale the monitor has now.
+        """
+        scale = float(scale)
+        if not 0.25 <= scale <= 10:
+            raise JffError(f"bad scale {scale!r}")
+        return float(self.request(f"output-scale {self._monitor(name)} {scale:g}")["scale"])
+
+    def layer_all(self, op):
+        """`layer-all hide|unhide|get`: put every panel aside (and give its room to the windows),
+        bring them back, or only list the layers.
+
+        Needs a jff with the `layer-all` command; an older one answers with an error (JffError),
+        and so does `hide` while the session is locked. `hide` and `unhide` reply
+        {"ok": true, "changed": 3, "layers": [...]}, `changed` being how many moved now.
+        """
+        if op not in ("hide", "unhide", "get"):
+            raise JffError(f"unknown layer operation {op!r}")
+        return self.request(f"layer-all {op}")
+
+    @staticmethod
+    def _monitor(name):
+        if not name or any(c.isspace() for c in name):
+            raise JffError(f"bad monitor name {name!r}")
+        return name
 
     def scroll(self, direction, n=1):
         """Turn the mouse wheel `n` notches `up`, `down`, `left` or `right` where the pointer is."""
@@ -347,7 +392,7 @@ class Jff:
         Without one the position is tracked here, and the first time that means the middle of
         the first monitor.
         """
-        asked = self._stream_call(lambda s: s.position())
+        asked = self._stream_call(lambda s: s.position(), kind="query")
         if asked is not None:
             return asked[0]
         with self._lock:

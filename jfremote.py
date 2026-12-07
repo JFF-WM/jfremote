@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import tomllib
+import uuid
 import vdf
 import requests
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 
+import jfremote_bluetooth as bluetooth
 import jfremote_security as security
 from jff_ipc import Jff, JffError
 from virtual_input import VirtualInput
@@ -60,9 +62,30 @@ async def follow_jff_clicks():
     jff.follow_clicks()
 
 
+@app.before_serving
+async def start_bluetooth():
+    if BLUETOOTH:
+        bluetooth.BluetoothService(BIND_ADDRESS, jfremote_port).start()
+
+
+@app.before_serving
+async def remember_output_scales():
+    # before any phone is connected: what the monitors are drawn at now is what they go back to
+    await asyncio.get_running_loop().run_in_executor(None, scales.start)
+
+
+@app.before_serving
+async def recover_hidden_layers():
+    # panels an earlier run left hidden (it was killed) come back before any phone connects
+    await asyncio.get_running_loop().run_in_executor(None, layers.start)
+
+
 @app.after_serving
 async def save_device_state():
     devices.flush()
+    # leave the monitors as they were found, whatever the phones asked for
+    scales.shutdown()
+    layers.shutdown()
 
 
 local_network_range = ""
@@ -108,8 +131,148 @@ PRIVATE_APPS = security.parse_private_apps(INI.get("private_apps"))
 # the address the server listens on: an IP or an interface name (empty: every interface)
 BIND_ADDRESS = security.resolve_bind(INI.get("bind_address"))
 CERT_FILE, KEY_FILE, CERT_FINGERPRINT = security.ensure_certificate()
+# phones may also reach the server over a Bluetooth link (`bluetooth = true` in the ini)
+BLUETOOTH = INI.get("bluetooth") is True
 devices = security.DeviceStore()
 attempts = security.AttemptLimiter()
+
+
+# --- lag diagnosis ---------------------------------------------------------------------------------
+# Prints "[lag] ..." lines only while something is slow (JFREMOTE_LAG=0 turns it off, JFREMOTE_LAG=all
+# prints a line every second while moves arrive). Each field is the worst value of the last second:
+#   loop      event loop was blocked this long (a sync call or the GIL held by a thread)
+#   gap       phone went quiet in the middle of continuous motion: network/phone stall, or loop blocked
+#   burst     messages that arrived in the 100 ms after such a stall (a backlog draining at once)
+#   pool      a pointer move waited this long for a free thread of the default executor
+#   lock      ...waited this long for the jff pointer-stream lock (another call was holding it)
+#   send      ...the write to jff took this long (jff not reading its socket: its buffer is full)
+#   jff_rtt   jff took this long to answer `cursor-position` after the moves before it (jff itself is slow)
+#   merged    most moves folded into one write (the worker was stuck for that many moves)
+#   queue     jobs waiting for a thread in the default executor
+LAG_MODE = os.environ.get("JFREMOTE_LAG", "1")
+LAG_LIMITS = {"loop": 40, "gap": 150, "pool": 30, "lock": 20, "send": 20, "jff_rtt": 50, "merged": 8, "queue": 3}
+
+
+def lag_print(text):
+    now = time.time()
+    stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
+    print(f"{stamp} [lag] {text}", flush=True)
+
+
+class LagWatch:
+    def __init__(self):
+        self.on = LAG_MODE != "0"
+        self.all = LAG_MODE == "all"
+        self._lock = threading.Lock()
+        self._max = {}
+        self._moves = 0
+        self._window = time.monotonic()
+        self._last_arrival = 0.0
+        self._streak = 0
+        self._burst_until = 0.0
+        self._burst_n = 0
+        self._started = False
+        self.windows_streams = 0  # open /ws/windows sockets (thumbnails compete for the same threads)
+
+    def note(self, name, value):
+        if not self.on:
+            return
+        with self._lock:
+            if value > self._max.get(name, 0.0):
+                self._max[name] = value
+
+    def jff_timing(self, kind, lock_wait, call):
+        if kind == "move":
+            self.note("lock", lock_wait)
+            self.note("send", call)
+
+    def moved(self, merged):
+        self.note("merged", merged)
+
+    def arrival(self, is_move):
+        """Called for every message that comes in on /ws."""
+        if not self.on:
+            return
+        now = time.monotonic()
+        if self._burst_until:
+            if now < self._burst_until:
+                self._burst_n += 1
+            else:
+                lag_print(f"burst after stall: {self._burst_n} messages in 100 ms (normal is ~10)")
+                self.note("burst", self._burst_n)
+                self._burst_until = 0.0
+        if not is_move:
+            return
+        with self._lock:
+            self._moves += 1
+        gap = (now - self._last_arrival) * 1000 if self._last_arrival else 0
+        self._last_arrival = now
+        if gap and gap < 40:
+            self._streak += 1
+            return
+        if gap > LAG_LIMITS["gap"] and self._streak >= 5:
+            self.note("gap", gap)
+            lag_print(f"stall: no move for {gap:.0f} ms in the middle of continuous motion ({self._streak} moves before)")
+            self._burst_until = now + 0.1
+            self._burst_n = 0
+        self._streak = 0
+
+    def start(self):
+        if self.on and not self._started:
+            self._started = True
+            jff.on_timing = self.jff_timing
+            asyncio.ensure_future(self._monitor())
+
+    async def _monitor(self):
+        loop = asyncio.get_running_loop()
+        last = time.monotonic()
+        probed = last
+        while True:
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            self.note("loop", (now - last - 0.02) * 1000)
+            last = now
+            if now - self._window < 1.0:
+                continue
+            with self._lock:
+                worst, moves = self._max, self._moves
+                self._max, self._moves = {}, 0
+            self._window = now
+            if moves:
+                # how far behind jff itself is: its answer comes after every move sent before it
+                started = time.monotonic()
+                try:
+                    await asyncio.wait_for(loop.run_in_executor(None, jff.barrier), 5)
+                    worst["jff_rtt"] = max(worst.get("jff_rtt", 0.0), (time.monotonic() - started) * 1000)
+                except Exception as e:
+                    lag_print(f"jff did not answer cursor-position in 5 s: {e!r}")
+            queue = getattr(getattr(loop, "_default_executor", None), "_work_queue", None)
+            if queue is not None:
+                worst["queue"] = queue.qsize()
+            slow = [k for k, v in worst.items() if v > LAG_LIMITS.get(k, 1e9)]
+            if slow or (self.all and moves):
+                fields = " ".join(f"{k}={worst[k]:.0f}" for k in sorted(worst))
+                flag = " SLOW:" + ",".join(slow) if slow else ""
+                lag_print(f"moves/s={moves} windows_streams={self.windows_streams} {fields}{flag}")
+
+
+lagwatch = LagWatch()
+
+
+@app.before_serving
+async def start_lag_watch():
+    lagwatch.start()
+
+
+def _timed(fn, *args):
+    """`fn(*args)` for the executor, noting how long it waited for a free thread."""
+    submitted = time.monotonic()
+
+    def run():
+        lagwatch.note("pool", (time.monotonic() - submitted) * 1000)
+        return fn(*args)
+
+    return run
 
 
 class PointerMover:
@@ -129,6 +292,7 @@ class PointerMover:
     def __init__(self):
         self._target = None
         self._rel = [0, 0]
+        self._merged = 0  # moves received since the worker last took what was waiting
         self._running = False
         # JFREMOTE_STATS=1 prints, once a second while moves arrive, how many came in and how many reached jff
         self._stats = os.environ.get("JFREMOTE_STATS") == "1"
@@ -155,6 +319,7 @@ class PointerMover:
     def move(self, x, y):
         """Absolute: the newest target wins."""
         self._target = (int(round(x)), int(round(y)))
+        self._merged += 1
         self._received_one()
 
     def move_rel(self, dx, dy):
@@ -162,6 +327,7 @@ class PointerMover:
         step = self.MAX_STEP
         self._rel[0] = max(-step, min(step, self._rel[0] + int(round(dx))))
         self._rel[1] = max(-step, min(step, self._rel[1] + int(round(dy))))
+        self._merged += 1
         self._received_one()
 
     async def idle(self):
@@ -181,12 +347,14 @@ class PointerMover:
                 target, self._target = self._target, None
                 dx, dy = self._rel
                 self._rel = [0, 0]
+                lagwatch.moved(self._merged)
+                self._merged = 0
                 self._to_jff += 1
                 try:
                     if target is not None:
-                        await loop.run_in_executor(None, jff.move_cursor, *target)
+                        await loop.run_in_executor(None, _timed(jff.move_cursor, *target))
                     if dx or dy:
-                        await loop.run_in_executor(None, jff.move_cursor_rel, dx, dy)
+                        await loop.run_in_executor(None, _timed(jff.move_cursor_rel, dx, dy))
                 except Exception as e:
                     print(f"Failed to move cursor: {e}")
         finally:
@@ -498,6 +666,10 @@ ALLOWED_IP_RANGES = [local_network_range] if local_network_range else []
 
 
 def ip_in_allowed_range(ip):
+    # a phone on the Bluetooth link: its connections come from this PC's own loopback range
+    # (jfremote_bluetooth.source_ip), which the network never delivers
+    if BLUETOOTH and bluetooth.in_bluetooth_range(ip):
+        return True
     try:
         return any(
             ipaddress.ip_address(ip) in ipaddress.ip_network(range)
@@ -1052,6 +1224,298 @@ async def api_monitor_switch(name, op):
     return jsonify({"name": name, "enabled": enabled})
 
 
+# --- output scale: the phone can ask for bigger monitors while it is connected ---------------------
+
+# what a phone may ask for (jff itself takes 0.25 to 10)
+OUTPUT_SCALE_MIN, OUTPUT_SCALE_MAX = 0.5, 4.0
+
+
+def _output_scale_restore_delay():
+    """`output_scale_restore_delay` (seconds) from the ini: how long a gone phone is waited for."""
+    value = INI.get("output_scale_restore_delay", 3)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 3.0
+    return max(0.0, min(float(value), 600.0))
+
+
+def parse_output_scale(args):
+    """The scale in a `set_output_scale` message's args, or ValueError with a sentence for the phone."""
+    try:
+        scale = float(args[0])
+    except (IndexError, TypeError, ValueError):
+        raise ValueError("a scale like 1.5 is needed") from None
+    if not OUTPUT_SCALE_MIN <= scale <= OUTPUT_SCALE_MAX:  # also false for nan
+        raise ValueError(f"the scale must be {OUTPUT_SCALE_MIN:g} to {OUTPUT_SCALE_MAX:g}")
+    return scale
+
+
+class OutputScales:
+    """Draws the monitors at the scale a connected phone asks for, and puts them back after.
+
+    The defaults are read when the server starts (`start`), before a phone can connect. They are
+    read again when the first phone asks, because the user may have changed a scale since, and
+    that is what the monitors must go back to. Scales are set through jff's `output-scale`, which
+    does not light a monitor again: nothing moves to another monitor and the screen stays on.
+
+    A phone holds the scale from its request until its websocket closes. The monitors go back
+    `restore_delay` seconds after the last phone is gone, so a wifi blip does not make them
+    jump twice. Two phones: the last request wins, and when it leaves the other one's is applied.
+
+    What is changed is kept in a file until it is put back, so a server that was killed puts
+    the monitors back the next time it starts.
+    """
+
+    def __init__(self, jff, state_file, restore_delay):
+        self._jff = jff
+        self._file = state_file
+        self._delay = restore_delay
+        self._lock = threading.RLock()
+        self._defaults = {}  # monitor -> the scale it goes back to
+        self._changed = set()  # the monitors set to a phone's scale and not put back yet
+        self._holders = {}  # session -> the scale it asked for, the last asked is the last item
+        self._timer = None
+
+    def _lit(self):
+        """Monitor -> scale of every monitor jff lights, virtual ones left out. Blocking."""
+        scales = {}
+        for output in self._jff.outputs():
+            name = output.get("name") or output.get("output")
+            if name and not str(name).startswith("TRANSIENT"):
+                scales[name] = self._jff.output_scale(name)
+        return scales
+
+    def start(self):
+        """Put back what an earlier run left changed, then store the defaults. Blocking."""
+        with self._lock:
+            self._recover()
+            try:
+                self._defaults = self._lit()
+            except JffError as e:
+                # jff is not up yet, or has no `output-scale`: the first request finds out
+                print(f"output scale: defaults not read: {e}")
+            else:
+                print(f"output scale: defaults {self._defaults}")
+
+    def request(self, session, scale):
+        """A phone wants every lit monitor at `scale` until it goes. Returns the scale. Blocking.
+
+        JffError when no monitor could be changed (no `output-scale` in jff, say).
+        """
+        with self._lock:
+            self._cancel_timer()
+            live = self._lit()
+            if self._changed:
+                # still at a phone's scale: only a monitor plugged in since is new
+                for name, current in live.items():
+                    self._defaults.setdefault(name, current)
+            else:
+                self._defaults.update(live)
+            self._save_state(live)
+            applied, failure = None, None
+            for name in live:
+                try:
+                    applied = self._jff.set_output_scale(name, scale)
+                    self._changed.add(name)
+                except JffError as e:
+                    failure = e
+            if applied is None:
+                raise failure or JffError("no monitor is lit")
+            self._holders.pop(session, None)
+            self._holders[session] = scale
+            return applied
+
+    def release(self, session):
+        """A phone is gone. Quick and never talks to jff: the work is done after the delay."""
+        with self._lock:
+            if self._holders.pop(session, None) is None:
+                return
+            self._cancel_timer()
+            self._timer = threading.Timer(self._delay, self._settle)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def shutdown(self):
+        """The server stops: the monitors go back at once, whoever is still connected."""
+        with self._lock:
+            self._cancel_timer()
+            self._holders.clear()
+            self._restore()
+
+    def _cancel_timer(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _settle(self):
+        with self._lock:
+            self._timer = None
+            if self._holders:
+                scale = next(reversed(self._holders.values()))
+                for name in sorted(self._changed):
+                    try:
+                        self._jff.set_output_scale(name, scale)
+                    except JffError as e:
+                        print(f"output scale: {name}: {e}")
+            else:
+                self._restore()
+
+    def _restore(self):
+        if not self._changed:
+            return
+        for name in sorted(self._changed):
+            try:
+                scale = self._jff.set_output_scale(name, self._defaults[name])
+                print(f"output scale: {name} back to {scale:g}")
+            except JffError as e:
+                # unplugged, or jff restarted and has its config's scale: nothing left to put back
+                print(f"output scale: {name} not put back: {e}")
+        self._changed.clear()
+        try:
+            self._file.unlink()
+        except OSError:
+            pass
+
+    def _save_state(self, names):
+        data = {"defaults": {name: self._defaults[name] for name in names}}
+        try:
+            tmp = self._file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            os.chmod(tmp, 0o600)
+            tmp.replace(self._file)
+        except OSError as e:
+            print(f"output scale: could not write {self._file}: {e}")
+
+    def _recover(self):
+        try:
+            defaults = json.loads(self._file.read_text()).get("defaults", {})
+        except (OSError, ValueError, AttributeError):
+            return
+        for name, scale in defaults.items():
+            try:
+                self._jff.set_output_scale(name, scale)
+                print(f"output scale: {name} back to {scale:g} (left over from the last run)")
+            except (JffError, TypeError) as e:
+                print(f"output scale: {name} not put back: {e}")
+        try:
+            self._file.unlink()
+        except OSError:
+            pass
+
+
+scales = OutputScales(
+    jff, security.state_dir() / "output_scales.json", _output_scale_restore_delay()
+)
+
+
+# --- panels: the phone can ask for them to be hidden while it is connected --------------------------
+
+
+class LayerHider:
+    """Hides the PC's panels (jff's `layer-all hide`) while a phone that asked is connected.
+
+    jff gives the room the panels held to the windows while they are hidden. A phone holds them
+    hidden from its request until its websocket closes. They come back (`layer-all unhide`)
+    `restore_delay` seconds after the last phone is gone, so a wifi blip does not make them
+    jump twice, the same wait the monitors' scale has.
+
+    A marker file stays while the panels are hidden, so a server that was killed brings them
+    back the next time it starts.
+    """
+
+    def __init__(self, jff, state_file, restore_delay):
+        self._jff = jff
+        self._file = state_file
+        self._delay = restore_delay
+        self._lock = threading.RLock()
+        self._holders = set()  # the sessions that asked
+        self._hidden = False
+        self._timer = None
+
+    def start(self):
+        """Bring back what an earlier run left hidden. Blocking."""
+        with self._lock:
+            if not self._file.exists():
+                return
+            try:
+                self._jff.layer_all("unhide")
+                print("layers: back (left hidden by the last run)")
+            except JffError as e:
+                # jff is not up: the marker stays for the next start
+                print(f"layers: not brought back: {e}")
+                return
+            self._forget()
+
+    def request(self, session):
+        """A phone wants the panels hidden until it goes. Returns how many were hidden now. Blocking.
+
+        Asked again (the phone came back) it also takes the panels that mapped since.
+        JffError when jff refuses (no `layer-all` in jff, the session is locked).
+        """
+        with self._lock:
+            self._cancel_timer()
+            reply = self._jff.layer_all("hide")
+            if not self._hidden:
+                self._hidden = True
+                try:
+                    self._file.write_text("hidden\n")
+                except OSError as e:
+                    print(f"layers: could not write {self._file}: {e}")
+            self._holders.add(session)
+            return reply.get("changed", 0)
+
+    def release(self, session):
+        """A phone is gone. Quick and never talks to jff: the work is done after the delay."""
+        with self._lock:
+            if session not in self._holders:
+                return
+            self._holders.discard(session)
+            self._cancel_timer()
+            self._timer = threading.Timer(self._delay, self._settle)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def shutdown(self):
+        """The server stops: the panels come back at once, whoever is still connected."""
+        with self._lock:
+            self._cancel_timer()
+            self._holders.clear()
+            self._show()
+
+    def _cancel_timer(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _settle(self):
+        with self._lock:
+            self._timer = None
+            if not self._holders:
+                self._show()
+
+    def _show(self):
+        if not self._hidden:
+            return
+        try:
+            reply = self._jff.layer_all("unhide")
+            print(f"layers: {reply.get('changed', 0)} back")
+        except JffError as e:
+            # jff went away and took its hidden panels with it: nothing left to bring back
+            print(f"layers: not brought back: {e}")
+        self._hidden = False
+        self._forget()
+
+    def _forget(self):
+        try:
+            self._file.unlink()
+        except OSError:
+            pass
+
+
+layers = LayerHider(
+    jff, security.state_dir() / "layers_hidden", _output_scale_restore_delay()
+)
+
+
 # --- windows: the app's window list, with live thumbnails ------------------------------------------
 
 # the picture sizes the app may ask for (px), and how often a window may be redrawn (per second)
@@ -1218,6 +1682,7 @@ async def windows_stream():
                 pass
 
     listener = asyncio.ensure_future(listen())
+    lagwatch.windows_streams += 1
     digests = {}  # window id -> digest of its last picture
     due = {}  # window id -> when to look at it next (monotonic)
     still = {}  # window id -> rounds in a row it did not change
@@ -1278,6 +1743,7 @@ async def windows_stream():
 
             await asyncio.sleep(max(0.01, frame_time - (time.monotonic() - started)))
     finally:
+        lagwatch.windows_streams -= 1
         listener.cancel()
 
 
@@ -1358,9 +1824,13 @@ async def _drag_watchdog():
 
 @app.websocket("/ws")
 async def handle_client():
+    # what this phone asked of the monitors is held until this socket closes
+    g.scale_session = uuid.uuid4().hex
     try:
         await websocket_session()
     finally:
+        scales.release(g.scale_session)
+        layers.release(g.scale_session)
         # a phone that leaves mid-drag (screen off, wifi gone) must not leave keys held down
         if drag_modifier is not None:
             try:
@@ -1383,6 +1853,7 @@ async def websocket_session():
         try:
             # Receive a message from the WebSocket client
             message = await websocket.receive()
+            lagwatch.arrival('"move_cursor' in message)
             # revoked, or no longer allowed to control, since the last message: nothing more is run
             if not security.session_valid(
                 devices, device["id"], security.CONTROL, client_ip
@@ -1395,6 +1866,7 @@ async def websocket_session():
                 '"move_cursor"' not in message
                 and '"move_cursor_rel"' not in message
                 and '"get_cursor_position"' not in message
+                and '"ping"' not in message
                 and '"set_clipboard"' not in message
                 and '"type_text"' not in message
             ):
@@ -1407,6 +1879,11 @@ async def websocket_session():
 
                 if command is None:
                     await websocket.send(json.dumps({"error": "Command not specified"}))
+                    continue
+
+                # lag diagnosis: the phone's round trip probe, answered at once (it waits in line behind the moves)
+                if command == "ping":
+                    await websocket.send(json.dumps({"pong": args[0] if args else 0}))
                     continue
 
                 # Handle the get_cursor_position command
@@ -1726,6 +2203,33 @@ async def websocket_session():
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to open URL: {str(e)}"})
+                        )
+                    continue
+
+                # Every monitor drawn at this scale until the phone disconnects
+                if command == "set_output_scale":
+                    try:
+                        scale = parse_output_scale(args)
+                        applied = await asyncio.get_running_loop().run_in_executor(
+                            None, scales.request, g.scale_session, scale
+                        )
+                        await websocket.send(json.dumps({"output_scale": applied}))
+                    except (JffError, ValueError) as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to set the output scale: {e}"})
+                        )
+                    continue
+
+                # Every panel hidden until the phone disconnects
+                if command == "set_hide_layers":
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, layers.request, g.scale_session
+                        )
+                        await websocket.send(json.dumps({"hide_layers": True}))
+                    except JffError as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to hide the panels: {e}"})
                         )
                     continue
 

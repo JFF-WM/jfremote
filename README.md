@@ -11,6 +11,8 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
 - Windows for the app: `GET /api/windows`, `POST /api/windows/<id>/focus`, and `/ws/windows`, which streams the window list and live thumbnails (jff's `window-thumbnail`, sent as JPEG) only while a client keeps it open.
+- Output scale: the app can ask for bigger (or smaller) monitors while it is connected, see below.
+- Panels: the app can ask for the PC's panels and bars to be hidden while it is connected, see below.
 - Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files from the phone (the share sheet, the Commands screen) into `~/Downloads`, or the folder set in the app or by `upload_dir`.
 
 ## Setup
@@ -48,6 +50,47 @@ refuses phones outside `local_network_range`.
 | `touchpad_speed`, `scroll_speed` | sent to the app                                       |
 | `upload_dir`                     | folder for files sent from the phone (default `~/Downloads`; the app's Settings can choose another) |
 | `upload_roots`                   | the only places a phone may write files in, the folder it chooses included (default `["~"]`) |
+| `output_scale_restore_delay`      | seconds to wait after the last phone disconnects before the monitors go back to their scale and the hidden panels come back (default 3, 0: at once) |
+| `bluetooth`                       | `true`: phones can also connect over Bluetooth (default off), see Bluetooth below |
+
+## Bluetooth
+
+With `bluetooth = true` in `jfremote.ini` a phone can connect over Bluetooth instead of the network,
+for a PC that has no Wi-Fi in common with the phone, or none at all.
+
+- Bluetooth is only a pipe: jfremote registers a serial service (RFCOMM, UUID `4a8f1c52-6b0e-4d3a-9c57-2e1d7a0b9f36`) with BlueZ and pipes every connection to its own HTTPS port. TLS with the pinned certificate, the pairing code and the tokens work exactly as they do on the network, so devices paired over Wi-Fi keep working and nothing is weaker.
+- The phone must be **paired with the PC in the Bluetooth settings of both** first; the service asks for an authenticated link, so a device that is not paired cannot connect. Pair it once, trust it, and it stays.
+- `python jfremote.py pair` puts the adapter's Bluetooth address in the QR (`bt=`); the app's "Bluetooth" connection uses it. With no network at all the QR's host is that address.
+- Needs `bluetoothd` running and PyGObject (already a requirement). jfremote talks to BlueZ over the system D-Bus, which a logged-in user may do by default. If BlueZ restarts, restart jfremote.
+- Every phone connects from an address of its own in `127.77.0.0/16` (seen in `auth.log` instead of an IP), so a phone that is locked out for wrong tokens does not lock out the others. They are accepted whatever `local_network_range` says: only a program on this PC can use such an address. With `bind_address` set to a LAN address the phones share the PC's own address instead.
+- Bluetooth is slower than Wi-Fi (about 1-2 Mbit/s): the touchpad, keys and commands are fine, window thumbnails and file uploads take longer. Every connection of the app (control, windows, requests) is its own Bluetooth link; at most 16 at a time.
+
+## Output scale
+
+In the app's Settings, "Scale the PC's monitors while connected" asks the server (`set_output_scale`,
+0.5 to 4) to draw every lit monitor at that scale, which makes everything bigger to read from the
+couch. The server puts the monitors back when the phone disconnects: the app is closed or goes to
+the background, or the connection is lost.
+
+- Needs a jff with the `output-scale` command. It changes the scale without lighting the monitor again, so the screen stays on and nothing moves to another monitor.
+- The scales the monitors have when the server starts are stored before any phone can connect. They are read again when a phone asks while no phone holds a scale, in case you changed one by hand in between, and that is what the monitors go back to.
+- With two phones the last request wins; when it leaves, the other phone's scale is applied.
+- What was changed is kept in `~/.local/share/jfremote/output_scales.json` until it is put back, so a server that was killed (`kill -9`, a crash) puts the monitors back the next time it starts. A normal stop puts them back at once.
+- jff forgets a scale set this way when it reloads its config; the monitors then have the scale of the config until the phone asks again (it does on every connect).
+- A phone that drops off wifi without closing the connection is only noticed when the connection times out.
+
+## Hidden panels
+
+In the app's Settings, "Hide the PC's panels while connected" asks the server (`set_hide_layers`) to
+run jff's `layer-all hide`: every panel, bar and launcher is hidden and the windows take the room
+their exclusive zones held. When the last phone that asked disconnects (the app is closed or goes to
+the background, or the connection is lost) the server runs `layer-all unhide`, after
+`output_scale_restore_delay` seconds.
+
+- Needs a jff with the `layer-all` command. It is refused while the session is locked.
+- Only panels that are mapped when the phone connects are hidden; the app asks again on every connect.
+- With two phones the panels come back when the last one has gone.
+- A marker, `~/.local/share/jfremote/layers_hidden`, stays while the panels are hidden, so a server that was killed (`kill -9`, a crash) brings them back the next time it starts. A normal stop brings them back at once.
 
 ## Menu cards
 

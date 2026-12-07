@@ -790,6 +790,17 @@ def _print_qr(text):
 def cmd_pair(args, ini, store):
     permissions = VIEW if args.view_only else CONTROL
     host, others = (args.host, []) if args.host else _default_host(ini)
+    # `bluetooth = true`: the QR also says which Bluetooth adapter to look for
+    bt = ""
+    if ini.get("bluetooth") is True:
+        from jfremote_bluetooth import adapter_address
+
+        bt = adapter_address()
+        if not bt:
+            print("Warning: bluetooth is on in the ini, but no Bluetooth adapter was found (bluetoothctl show)")
+    if not host and bt:
+        # no network at all: the phone only needs a name for this PC, it connects by Bluetooth
+        host = bt
     if not host:
         print("Could not find this PC's address: pass it with --host")
         return 1
@@ -798,7 +809,7 @@ def cmd_pair(args, ini, store):
     code, expires = store.start_pairing(permissions)
     code_hash = hash_token(code)
     uri = "jfremote://pair?" + urllib.parse.urlencode(
-        {"v": 1, "host": host, "port": port, "fp": fp, "code": code}
+        {"v": 1, "host": host, "port": port, "fp": fp, "code": code, **({"bt": bt} if bt else {})}
     )
     before = {d["id"] for d in store.all()}
 
@@ -806,6 +817,8 @@ def cmd_pair(args, ini, store):
     _print_qr(uri)
     print(f"\nOr paste this link in the app:\n{uri}\n")
     print(f"Address {host}:{port}, certificate {fp[:16]}…")
+    if bt:
+        print(f"Bluetooth adapter {bt}: the phone must be paired with this PC in the Bluetooth settings first")
     if others:
         print(f"This PC is also at {', '.join(others)} (use --host to put another in the QR)")
     try:
