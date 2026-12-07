@@ -46,7 +46,7 @@ refuses phones outside `local_network_range`.
 | -------------------------------- | ----------------------------------------------------- |
 | `api_token`                      | the token the app sends                               |
 | `local_network_range`            | networks allowed on the websocket                     |
-| `temporary_cursor_size`          | cursor size while you move the pointer from the phone |
+| `temporary_cursor_size`          | cursor size while you move the pointer from the phone (the app's Settings can choose another, it is asked for on every connect) |
 | `touchpad_speed`, `scroll_speed` | sent to the app                                       |
 | `upload_dir`                     | folder for files sent from the phone (default `~/Downloads`; the app's Settings can choose another) |
 | `upload_roots`                   | the only places a phone may write files in, the folder it chooses included (default `["~"]`) |

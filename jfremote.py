@@ -660,6 +660,17 @@ def enlarge_cursor():
     schedule_cursor_reset()
 
 
+def set_temporary_cursor_size(size):
+    """The size the cursor gets from now on while the pointer moves (the phone's setting), 1 to 512."""
+    global TEMPORARY_CURSOR_SIZE, cursor_enlarged
+    size = int(size)
+    if not 1 <= size <= 512:
+        raise ValueError("the cursor size must be 1 to 512")
+    TEMPORARY_CURSOR_SIZE = size
+    # the gsettings fallback only sets the size when the cursor is not big already
+    cursor_enlarged = False
+
+
 ENLARGE_EVERY = 1.0  # seconds between two enlargings while the pointer keeps moving
 _last_enlarge = 0.0
 
@@ -2344,6 +2355,16 @@ async def websocket_session():
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to scroll: {str(e)}"})
+                        )
+                    continue
+
+                # The size of the cursor while the pointer moves: args are [size in px]
+                if command == "set_cursor_size":
+                    try:
+                        set_temporary_cursor_size(args[0])
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to set the cursor size: {str(e)}"})
                         )
                     continue
 
