@@ -1,8 +1,13 @@
 """Client for the jff compositor IPC (a line based protocol on a unix socket).
 
-jff can't tell us where the pointer is, so `Jff` keeps track of it: every move goes through
-`move_cursor`, whose reply says where the pointer really ended up, and clicks seen on a
-`watch clicks` connection resync it when something else moved the pointer.
+Pointer moves go over one long-lived `pointer-stream` connection: `move-cursor-rel DX DY` lines
+that jff does not answer, so a move costs one small write (no connect, no reply, and jff adds up
+the moves that arrive together). Where the pointer is comes from `cursor-position` asked on the
+same connection, so its answer also proves jff handled every move sent before it.
+
+A jff without `pointer-stream` still works the old way: one request per move, and `Jff` keeps
+track of the pointer itself (every move's reply says where it ended up, and clicks seen on a
+`watch clicks` connection resync it when something else moved the pointer).
 """
 
 import json
@@ -35,6 +40,65 @@ def socket_path():
     raise JffError("no running jff found (is $JFF_SOCKET or $XDG_RUNTIME_DIR set?)")
 
 
+class _NoStream(Exception):
+    """jff does not know `pointer-stream` (it is older than the command)."""
+
+
+class _PointerStream:
+    """One `pointer-stream` connection. Not thread safe: `Jff` holds a lock around it."""
+
+    def __init__(self, path):
+        self._buf = b""
+        self._conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._conn.settimeout(5)
+            self._conn.connect(path)
+            self._conn.sendall(b"pointer-stream\n")
+            ack = self._read_line()
+        except OSError:
+            self.close()
+            raise
+        try:
+            reply = json.loads(ack)
+        except json.JSONDecodeError:
+            reply = {}
+        if not reply.get("ok"):
+            self.close()
+            # an old jff says what it does not know and hangs up
+            raise _NoStream(ack.strip() or "no answer")
+
+    def close(self):
+        try:
+            self._conn.close()
+        except OSError:
+            pass
+
+    def _read_line(self):
+        while b"\n" not in self._buf:
+            chunk = self._conn.recv(4096)
+            if not chunk:
+                raise OSError("jff closed the pointer stream")
+            self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line.decode()
+
+    def send(self, line):
+        self._conn.sendall(line.encode() + b"\n")
+
+    def position(self):
+        """Ask where the pointer is: the answer comes after every move sent before."""
+        self.send("cursor-position")
+        while True:
+            reply = json.loads(self._read_line())
+            if reply.get("ok") and "x" in reply:
+                return reply["x"], reply["y"]
+            if 'unknown command "cursor-position"' in str(reply.get("error", "")):
+                # a jff with `pointer-stream` but without `cursor-position`: update it
+                self.close()
+                raise _NoStream(reply["error"])
+            # an error line for an earlier request: nothing to do about it here
+
+
 def _read_line(conn):
     data = b""
     while not data.endswith(b"\n"):
@@ -53,6 +117,36 @@ class Jff:
         self._watching = False
         # whether jff's `window-thumbnail` knows `own` (None: not found out yet)
         self._thumb_own = None
+        # the pointer stream: None until the first move, `_stream_ok` goes False for a jff without it
+        self._stream = None
+        self._stream_ok = True
+        self._stream_lock = threading.Lock()
+
+    def _stream_call(self, fn):
+        """Run `fn(stream)` on the pointer stream and return `(result,)`, None without a stream.
+
+        A stream that broke (jff restarted) is opened again once before giving up.
+        """
+        if not self._stream_ok:
+            return None
+        with self._stream_lock:
+            for attempt in (1, 2):
+                try:
+                    if self._stream is None:
+                        self._stream = _PointerStream(self._path or socket_path())
+                    return (fn(self._stream),)
+                except _NoStream:
+                    if self._stream is not None:
+                        self._stream.close()
+                    self._stream = None
+                    self._stream_ok = False
+                    return None
+                except (OSError, ValueError) as err:
+                    if self._stream is not None:
+                        self._stream.close()
+                        self._stream = None
+                    if attempt == 2:
+                        raise JffError(f"cannot talk to jff: {err}") from err
 
     def request(self, line):
         """Send one command line and return the reply, raising JffError on failure."""
@@ -148,14 +242,38 @@ class Jff:
         return snapshot.get("outputs", [])
 
     def move_cursor(self, x, y):
-        """Move the pointer to (x, y) in the shared space, return where it ended up."""
-        reply = self.request(f"move-cursor {int(round(x))} {int(round(y))}")
+        """Move the pointer to (x, y) in the shared space.
+
+        On the pointer stream jff does not answer, so what comes back is (x, y) as asked, not
+        where the pointer ended up (jff stops it at the edge of the screens): `cursor_position`
+        says where it really is. Without a stream, where it ended up.
+        """
+        x, y = int(round(x)), int(round(y))
+        if self._stream_call(lambda s: s.send(f"move-cursor {x} {y}")) is not None:
+            return (x, y)
+        reply = self.request(f"move-cursor {x} {y}")
         with self._lock:
             self._cursor = (reply["x"], reply["y"])
         return self._cursor
 
+    def move_cursor_rel(self, dx, dy):
+        """Move the pointer by (dx, dy) pixels from where it is now.
+
+        Nothing comes back on the pointer stream. A jff without it moves from the position
+        tracked here instead.
+        """
+        dx, dy = int(round(dx)), int(round(dy))
+        if dx == 0 and dy == 0:
+            return
+        if self._stream_call(lambda s: s.send(f"move-cursor-rel {dx} {dy}")) is None:
+            self.move_relative(dx, dy)
+
+    def barrier(self):
+        """Return once jff has handled every move sent so far (it only reads them in order)."""
+        self._stream_call(lambda s: s.position())
+
     def cursor_known(self):
-        """The tracked pointer position, or None before the first move. Never talks to jff."""
+        """The position tracked without a pointer stream, or None. Never talks to jff."""
         with self._lock:
             return self._cursor
 
@@ -224,7 +342,14 @@ class Jff:
             self._cursor = (reply["x"], reply["y"])
 
     def cursor_position(self):
-        """Where the pointer is. The first time that means the middle of the first monitor."""
+        """Where the pointer is, jff's own answer when it has a pointer stream.
+
+        Without one the position is tracked here, and the first time that means the middle of
+        the first monitor.
+        """
+        asked = self._stream_call(lambda s: s.position())
+        if asked is not None:
+            return asked[0]
         with self._lock:
             if self._cursor is not None:
                 return self._cursor

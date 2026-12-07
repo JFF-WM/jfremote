@@ -10,6 +10,7 @@ import asyncio
 import base64
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -112,67 +113,81 @@ attempts = security.AttemptLimiter()
 
 
 class PointerMover:
-    """Latest-wins pointer moves.
+    """Pointer moves, off the event loop, over jff's long-lived `pointer-stream`.
 
-    The touchpad and the air mouse send ~80 move_cursor a second and every jff request opens a
-    socket, so answering each one in turn made a queue (the lag). Here a move only stores the newest
-    target; one worker sends it to jff, off the event loop, and whatever arrived meanwhile is
-    replaced by the newest. A target jff already got, with the pointer still where it ended up, is
-    not sent again.
+    The touchpad and the air mouse send ~80 moves a second. A move only adds to what is waiting;
+    one worker sends it to jff (a single small write, jff does not answer), and everything that
+    arrived while the worker was busy goes out as one move: relative moves (`move_cursor_rel`)
+    are added up, so no motion is lost, absolute ones (`move_cursor`, kept for older phones)
+    keep only the newest target.
     """
+
+    MAX_STEP = (
+        1_000_000  # a delta jff can read as a whole number, whatever the phone sent
+    )
 
     def __init__(self):
         self._target = None
+        self._rel = [0, 0]
         self._running = False
-        self._last_target = None
-        self._ended = None
         # JFREMOTE_STATS=1 prints, once a second while moves arrive, how many came in and how many reached jff
         self._stats = os.environ.get("JFREMOTE_STATS") == "1"
         self._window = time.monotonic()
-        self._received = self._to_jff = self._skipped = 0
+        self._received = self._to_jff = 0
         self.last_move = time.monotonic()
 
     def _count(self):
         now = time.monotonic()
         if now - self._window >= 1:
-            print(
-                f"move_cursor/s: received={self._received} "
-                f"to_jff={self._to_jff} skipped_same_spot={self._skipped}"
-            )
+            print(f"moves/s: received={self._received} to_jff={self._to_jff}")
             self._window = now
-            self._received = self._to_jff = self._skipped = 0
+            self._received = self._to_jff = 0
 
-    def move(self, x, y):
+    def _received_one(self):
         self.last_move = time.monotonic()
         if self._stats:
             self._received += 1
             self._count()
-        self._target = (int(round(x)), int(round(y)))
         if not self._running:
             self._running = True
             asyncio.ensure_future(self._run())
 
+    def move(self, x, y):
+        """Absolute: the newest target wins."""
+        self._target = (int(round(x)), int(round(y)))
+        self._received_one()
+
+    def move_rel(self, dx, dy):
+        """Relative: added to what is waiting."""
+        step = self.MAX_STEP
+        self._rel[0] = max(-step, min(step, self._rel[0] + int(round(dx))))
+        self._rel[1] = max(-step, min(step, self._rel[1] + int(round(dy))))
+        self._received_one()
+
     async def idle(self):
-        """Wait until every move received so far reached jff (a position answer must include them)."""
+        """Wait until every move received so far was sent to jff (a position answer must include them)."""
         while self._running:
             await asyncio.sleep(0.002)
+
+    async def settle(self):
+        """`idle`, and then until jff has handled them: for what goes to jff on another connection."""
+        await self.idle()
+        await asyncio.get_running_loop().run_in_executor(None, jff.barrier)
 
     async def _run(self):
         loop = asyncio.get_running_loop()
         try:
-            while self._target is not None:
+            while self._target is not None or self._rel != [0, 0]:
                 target, self._target = self._target, None
-                if target == self._last_target and jff.cursor_known() == self._ended:
-                    self._skipped += 1
-                    continue  # the same spot again: nothing to tell jff
+                dx, dy = self._rel
+                self._rel = [0, 0]
                 self._to_jff += 1
                 try:
-                    self._ended = await loop.run_in_executor(
-                        None, jff.move_cursor, *target
-                    )
-                    self._last_target = target
+                    if target is not None:
+                        await loop.run_in_executor(None, jff.move_cursor, *target)
+                    if dx or dy:
+                        await loop.run_in_executor(None, jff.move_cursor_rel, dx, dy)
                 except Exception as e:
-                    self._last_target = None
                     print(f"Failed to move cursor: {e}")
         finally:
             self._running = False
@@ -411,6 +426,32 @@ def enlarge_cursor():
     schedule_cursor_reset()
 
 
+ENLARGE_EVERY = 1.0  # seconds between two enlargings while the pointer keeps moving
+_last_enlarge = 0.0
+
+
+def enlarge_cursor_soon():
+    """Make the cursor big because the pointer is moving, at most once a second.
+
+    Called for every relative move, so it must cost nothing most of the time: the work goes to
+    a thread and a move in the last second does nothing. Moving the pointer is what enlarges
+    the cursor now, the phone does not have to ask for the pointer position for that.
+    """
+    global _last_enlarge
+    now = time.monotonic()
+    if now - _last_enlarge < ENLARGE_EVERY:
+        return
+    _last_enlarge = now
+
+    def run():
+        try:
+            enlarge_cursor()
+        except Exception as e:
+            print(f"Failed to enlarge the cursor: {e}")
+
+    asyncio.get_running_loop().run_in_executor(None, run)
+
+
 def get_local_ip():
     try:
         # Get all network interfaces
@@ -534,7 +575,16 @@ def clipboard_write(text):
 
 
 TYPE_TEXT_MAX_CHARS = 2000
-TERMINAL_APPS = ("foot", "kitty", "alacritty", "wezterm", "konsole", "xterm", "terminal", "ghostty")
+TERMINAL_APPS = (
+    "foot",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "konsole",
+    "xterm",
+    "terminal",
+    "ghostty",
+)
 
 
 def type_text(text):
@@ -570,17 +620,25 @@ def upload_directory(folder=None):
     ~/Downloads. A relative path is inside the home folder. Only folders inside `upload_roots` of the
     ini (default: the home folder) are accepted, so a paired phone cannot write anywhere else.
     """
-    wanted = (folder or "").strip() or str(INI.get("upload_dir") or "").strip() or UPLOAD_DIR
+    wanted = (
+        (folder or "").strip() or str(INI.get("upload_dir") or "").strip() or UPLOAD_DIR
+    )
     wanted = os.path.expanduser(wanted)
     if not os.path.isabs(wanted):
         wanted = os.path.join(os.path.expanduser("~"), wanted)
-    path = os.path.realpath(wanted)  # also resolves symlinks, so none can lead out of the roots
+    path = os.path.realpath(
+        wanted
+    )  # also resolves symlinks, so none can lead out of the roots
     roots = INI.get("upload_roots", ["~"])
     if isinstance(roots, str):
         roots = [roots]
-    roots = [os.path.realpath(os.path.expanduser(str(r))) for r in roots if str(r).strip()]
+    roots = [
+        os.path.realpath(os.path.expanduser(str(r))) for r in roots if str(r).strip()
+    ]
     if not any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
-        raise ValueError(f"{path} is outside the folders this PC accepts files in ({', '.join(roots)})")
+        raise ValueError(
+            f"{path} is outside the folders this PC accepts files in ({', '.join(roots)})"
+        )
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -796,11 +854,20 @@ async def check_auth():
     if request.method == "POST" and request.path == "/pair":
         return
     device, failure = security.check_request(
-        devices, attempts, request.headers, request.remote_addr, request.method, request.path
+        devices,
+        attempts,
+        request.headers,
+        request.remote_addr,
+        request.method,
+        request.path,
     )
     if failure:
         status, message, wait = failure
-        return jsonify({"error": message}), status, ({"Retry-After": str(wait)} if wait else {})
+        return (
+            jsonify({"error": message}),
+            status,
+            ({"Retry-After": str(wait)} if wait else {}),
+        )
     g.device = device
 
 
@@ -808,7 +875,12 @@ async def check_auth():
 async def check_ws_auth():
     # before_request does not run for websockets: without this /ws was open to the whole subnet
     device, failure = security.check_request(
-        devices, attempts, websocket.headers, websocket.remote_addr, "GET", websocket.path
+        devices,
+        attempts,
+        websocket.headers,
+        websocket.remote_addr,
+        "GET",
+        websocket.path,
     )
     if failure:
         abort(failure[0])
@@ -1249,7 +1321,7 @@ async def start_drag(modifier):
     if drag_modifier is not None:
         await stop_drag()
     await (
-        mover.idle()
+        mover.settle()
     )  # the pointer has to be where the user left it before the button goes down
     await asyncio.get_running_loop().run_in_executor(None, _drag_press, modifier)
     drag_modifier = modifier
@@ -1264,7 +1336,7 @@ async def stop_drag():
     if modifier is None:
         return
     try:
-        await mover.idle()  # the window ends where the last move put the pointer
+        await mover.settle()  # the window ends where the last move put the pointer
     finally:
         await asyncio.get_running_loop().run_in_executor(None, _drag_release, modifier)
 
@@ -1317,10 +1389,11 @@ async def websocket_session():
             ):
                 await websocket.close(code=1008)
                 break
-            # move_cursor and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
+            # move_cursor, move_cursor_rel and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
             # set_clipboard and type_text carry what was copied or dictated: it must not end up in the log
             if (
                 '"move_cursor"' not in message
+                and '"move_cursor_rel"' not in message
                 and '"get_cursor_position"' not in message
                 and '"set_clipboard"' not in message
                 and '"type_text"' not in message
@@ -1374,7 +1447,10 @@ async def websocket_session():
                 # The phone's clipboard text to the PC
                 if command == "set_clipboard":
                     text = args[0] if args else None
-                    if not isinstance(text, str) or len(text.encode()) > CLIPBOARD_MAX_BYTES:
+                    if (
+                        not isinstance(text, str)
+                        or len(text.encode()) > CLIPBOARD_MAX_BYTES
+                    ):
                         await websocket.send(
                             json.dumps({"error": "Clipboard text missing or over 1 MB"})
                         )
@@ -1411,12 +1487,42 @@ async def websocket_session():
                         )
                     continue
 
+                # Relative pointer move: args are [dx, dy] in pixels from where the pointer is now
+                if command == "move_cursor_rel":
+                    try:
+                        dx, dy = args
+                        if not all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(v)
+                            for v in (dx, dy)
+                        ):
+                            raise ValueError("numbers expected")
+                        # no reply on success, like move_cursor: it is sent ~100 times a second
+                        mover.move_rel(dx, dy)
+                        enlarge_cursor_soon()
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "error": f"Invalid arguments for move_cursor_rel: {str(e)}"
+                                }
+                            )
+                        )
+                    continue
+
                 # Text with characters that have no key (accents, emoji): pasted, see type_text
                 if command == "type_text":
                     text = args[0] if args else None
-                    if not isinstance(text, str) or not text or len(text) > TYPE_TEXT_MAX_CHARS:
+                    if (
+                        not isinstance(text, str)
+                        or not text
+                        or len(text) > TYPE_TEXT_MAX_CHARS
+                    ):
                         await websocket.send(
-                            json.dumps({"error": "Text missing or over 2000 characters"})
+                            json.dumps(
+                                {"error": "Text missing or over 2000 characters"}
+                            )
                         )
                         continue
                     try:
@@ -1533,13 +1639,18 @@ async def websocket_session():
                             file_bytes = base64.b64decode(args["file_data"])
                             return save_upload(folder, filename, file_bytes)
 
-                        saved, directory = await asyncio.get_running_loop().run_in_executor(
+                        (
+                            saved,
+                            directory,
+                        ) = await asyncio.get_running_loop().run_in_executor(
                             None, store
                         )
 
                         await websocket.send(
                             json.dumps(
-                                {"message": f"File uploaded successfully: {saved} (in {directory})"}
+                                {
+                                    "message": f"File uploaded successfully: {saved} (in {directory})"
+                                }
                             )
                         )
                     except Exception as e:
@@ -1689,6 +1800,8 @@ async def websocket_session():
                     try:
                         button, action = args
                         if action == "full" and button in JFF_CLICKS:
+                            # the click goes on another connection: the moves before it come first
+                            await mover.settle()
                             jff.click(JFF_CLICKS[button])
                         else:
                             keys.click(button, action)

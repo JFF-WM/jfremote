@@ -62,6 +62,12 @@ file gives the button its text.
 
 ## Notes on jff
 
-- jff can't report where the pointer is, so jfremote keeps track of it and resyncs on every click.
-  The first move after starting puts the pointer in the middle of the first monitor.
+- Pointer moves use jff's `pointer-stream`: one connection that stays open, and the phone's
+  `move_cursor_rel` (dx, dy) becomes `move-cursor-rel DX DY` lines jff does not answer. Moves that
+  arrive together are added up, so nothing is lost and there is no queue. The phone's position
+  questions (`get_cursor_position`) are answered by jff's `cursor-position`, asked on the same
+  connection after the moves. The older absolute `move_cursor` command still works.
+- With a jff that has no `pointer-stream` (older than `move-cursor-rel`) jfremote falls back to one
+  request per move and keeps track of the pointer itself: the first move after starting puts the
+  pointer in the middle of the first monitor, and every click resyncs it.
 - The overview button runs jff's `toggle-overview`.
