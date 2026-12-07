@@ -150,12 +150,24 @@ attempts = security.AttemptLimiter()
 #   merged    most moves folded into one write (the worker was stuck for that many moves)
 #   queue     jobs waiting for a thread in the default executor
 LAG_MODE = os.environ.get("JFREMOTE_LAG", "1")
-LAG_LIMITS = {"loop": 40, "gap": 150, "pool": 30, "lock": 20, "send": 20, "jff_rtt": 50, "merged": 8, "queue": 3}
+LAG_LIMITS = {
+    "loop": 40,
+    "gap": 150,
+    "pool": 30,
+    "lock": 20,
+    "send": 20,
+    "jff_rtt": 50,
+    "merged": 8,
+    "queue": 3,
+}
 
 
 def lag_print(text):
     now = time.time()
-    stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
+    stamp = (
+        time.strftime("%H:%M:%S", time.localtime(now))
+        + f".{int(now * 1000) % 1000:03d}"
+    )
     print(f"{stamp} [lag] {text}", flush=True)
 
 
@@ -172,7 +184,9 @@ class LagWatch:
         self._burst_until = 0.0
         self._burst_n = 0
         self._started = False
-        self.windows_streams = 0  # open /ws/windows sockets (thumbnails compete for the same threads)
+        self.windows_streams = (
+            0  # open /ws/windows sockets (thumbnails compete for the same threads)
+        )
 
     def note(self, name, value):
         if not self.on:
@@ -198,7 +212,9 @@ class LagWatch:
             if now < self._burst_until:
                 self._burst_n += 1
             else:
-                lag_print(f"burst after stall: {self._burst_n} messages in 100 ms (normal is ~10)")
+                lag_print(
+                    f"burst after stall: {self._burst_n} messages in 100 ms (normal is ~10)"
+                )
                 self.note("burst", self._burst_n)
                 self._burst_until = 0.0
         if not is_move:
@@ -212,7 +228,9 @@ class LagWatch:
             return
         if gap > LAG_LIMITS["gap"] and self._streak >= 5:
             self.note("gap", gap)
-            lag_print(f"stall: no move for {gap:.0f} ms in the middle of continuous motion ({self._streak} moves before)")
+            lag_print(
+                f"stall: no move for {gap:.0f} ms in the middle of continuous motion ({self._streak} moves before)"
+            )
             self._burst_until = now + 0.1
             self._burst_n = 0
         self._streak = 0
@@ -243,17 +261,23 @@ class LagWatch:
                 started = time.monotonic()
                 try:
                     await asyncio.wait_for(loop.run_in_executor(None, jff.barrier), 5)
-                    worst["jff_rtt"] = max(worst.get("jff_rtt", 0.0), (time.monotonic() - started) * 1000)
+                    worst["jff_rtt"] = max(
+                        worst.get("jff_rtt", 0.0), (time.monotonic() - started) * 1000
+                    )
                 except Exception as e:
                     lag_print(f"jff did not answer cursor-position in 5 s: {e!r}")
-            queue = getattr(getattr(loop, "_default_executor", None), "_work_queue", None)
+            queue = getattr(
+                getattr(loop, "_default_executor", None), "_work_queue", None
+            )
             if queue is not None:
                 worst["queue"] = queue.qsize()
             slow = [k for k, v in worst.items() if v > LAG_LIMITS.get(k, 1e9)]
             if slow or (self.all and moves):
                 fields = " ".join(f"{k}={worst[k]:.0f}" for k in sorted(worst))
                 flag = " SLOW:" + ",".join(slow) if slow else ""
-                lag_print(f"moves/s={moves} windows_streams={self.windows_streams} {fields}{flag}")
+                lag_print(
+                    f"moves/s={moves} windows_streams={self.windows_streams} {fields}{flag}"
+                )
 
 
 lagwatch = LagWatch()
@@ -352,9 +376,13 @@ class PointerMover:
                 self._to_jff += 1
                 try:
                     if target is not None:
-                        await loop.run_in_executor(None, _timed(jff.move_cursor, *target))
+                        await loop.run_in_executor(
+                            None, _timed(jff.move_cursor, *target)
+                        )
                     if dx or dy:
-                        await loop.run_in_executor(None, _timed(jff.move_cursor_rel, dx, dy))
+                        await loop.run_in_executor(
+                            None, _timed(jff.move_cursor_rel, dx, dy)
+                        )
                 except Exception as e:
                     print(f"Failed to move cursor: {e}")
         finally:
@@ -362,6 +390,44 @@ class PointerMover:
 
 
 mover = PointerMover()
+
+
+class WheelScroller:
+    """Mouse wheel notches, off the websocket loop.
+
+    A scroll only adds to what is waiting (up is negative); one worker sends the net total to jff
+    as a single `scroll`, so a burst of messages is one call and the loop never waits for jff.
+    """
+
+    def __init__(self):
+        self._pending = 0
+        self._running = False
+
+    def add(self, direction, notches):
+        self._pending += notches if direction == "down" else -notches
+        if not self._running:
+            self._running = True
+            asyncio.ensure_future(self._run())
+
+    async def _run(self):
+        loop = asyncio.get_running_loop()
+        try:
+            while self._pending:
+                total, self._pending = self._pending, 0
+                direction = "down" if total > 0 else "up"
+                left = abs(total)
+                while left:
+                    chunk = min(left, 100)  # jff takes at most 100 notches per scroll
+                    left -= chunk
+                    try:
+                        await loop.run_in_executor(None, jff.scroll, direction, chunk)
+                    except Exception as e:
+                        print(f"Failed to scroll: {e}")
+        finally:
+            self._running = False
+
+
+scroller = WheelScroller()
 
 # the buttons jff clicks itself, the others go through uinput
 JFF_CLICKS = {"BTN_LEFT": "left", "BTN_RIGHT": "right", "BTN_MIDDLE": "middle"}
@@ -1245,7 +1311,9 @@ def parse_output_scale(args):
     except (IndexError, TypeError, ValueError):
         raise ValueError("a scale like 1.5 is needed") from None
     if not OUTPUT_SCALE_MIN <= scale <= OUTPUT_SCALE_MAX:  # also false for nan
-        raise ValueError(f"the scale must be {OUTPUT_SCALE_MIN:g} to {OUTPUT_SCALE_MAX:g}")
+        raise ValueError(
+            f"the scale must be {OUTPUT_SCALE_MIN:g} to {OUTPUT_SCALE_MAX:g}"
+        )
     return scale
 
 
@@ -1271,7 +1339,9 @@ class OutputScales:
         self._delay = restore_delay
         self._lock = threading.RLock()
         self._defaults = {}  # monitor -> the scale it goes back to
-        self._changed = set()  # the monitors set to a phone's scale and not put back yet
+        self._changed = (
+            set()
+        )  # the monitors set to a phone's scale and not put back yet
         self._holders = {}  # session -> the scale it asked for, the last asked is the last item
         self._timer = None
 
@@ -1393,7 +1463,9 @@ class OutputScales:
         for name, scale in defaults.items():
             try:
                 self._jff.set_output_scale(name, scale)
-                print(f"output scale: {name} back to {scale:g} (left over from the last run)")
+                print(
+                    f"output scale: {name} back to {scale:g} (left over from the last run)"
+                )
             except (JffError, TypeError) as e:
                 print(f"output scale: {name} not put back: {e}")
         try:
@@ -2216,7 +2288,9 @@ async def websocket_session():
                         await websocket.send(json.dumps({"output_scale": applied}))
                     except (JffError, ValueError) as e:
                         await websocket.send(
-                            json.dumps({"error": f"Failed to set the output scale: {e}"})
+                            json.dumps(
+                                {"error": f"Failed to set the output scale: {e}"}
+                            )
                         )
                     continue
 
@@ -2261,9 +2335,12 @@ async def websocket_session():
                     try:
                         direction = args[0]
                         notches = int(args[1]) if len(args) > 1 else 1
-                        await asyncio.get_running_loop().run_in_executor(
-                            None, jff.scroll, direction, notches
-                        )
+                        if direction in ("up", "down"):
+                            scroller.add(direction, max(1, min(notches, 1000)))
+                        else:  # left / right: rare, sent as they come
+                            await asyncio.get_running_loop().run_in_executor(
+                                None, jff.scroll, direction, notches
+                            )
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to scroll: {str(e)}"})
