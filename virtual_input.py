@@ -15,6 +15,21 @@ MODIFIERS = {
 }
 
 
+GAMEPAD_BUTTONS = (
+    "BTN_SOUTH",
+    "BTN_EAST",
+    "BTN_WEST",
+    "BTN_NORTH",
+    "BTN_TL",
+    "BTN_TR",
+    "BTN_SELECT",
+    "BTN_START",
+    "BTN_MODE",
+    "BTN_THUMBL",
+    "BTN_THUMBR",
+)
+
+
 class VirtualInputError(Exception):
     pass
 
@@ -40,9 +55,11 @@ class VirtualInput:
         self._lock = threading.Lock()
         self._keyboard = None
         self._mouse = None
+        self._gamepad = None
 
     def _device(self, kind):
-        UInput, ecodes = _evdev().UInput, _evdev().ecodes
+        evdev = _evdev()
+        UInput, ecodes, AbsInfo = evdev.UInput, evdev.ecodes, evdev.AbsInfo
         with self._lock:
             if kind == "keyboard" and self._keyboard is None:
                 keys = [code for code in ecodes.keys if code < ecodes.BTN_MISC]
@@ -61,7 +78,29 @@ class VirtualInput:
                     ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y, ecodes.REL_WHEEL],
                 }
                 self._mouse = self._create(UInput, caps, "jfremote mouse")
-            return self._keyboard if kind == "keyboard" else self._mouse
+            if kind == "gamepad" and self._gamepad is None:
+                stick = AbsInfo(value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0)
+                trigger = AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)
+                hat = AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)
+                caps = {
+                    ecodes.EV_KEY: [ecodes.ecodes[b] for b in GAMEPAD_BUTTONS],
+                    ecodes.EV_ABS: [
+                        (ecodes.ABS_X, stick),
+                        (ecodes.ABS_Y, stick),
+                        (ecodes.ABS_RX, stick),
+                        (ecodes.ABS_RY, stick),
+                        (ecodes.ABS_Z, trigger),
+                        (ecodes.ABS_RZ, trigger),
+                        (ecodes.ABS_HAT0X, hat),
+                        (ecodes.ABS_HAT0Y, hat),
+                    ],
+                }
+                self._gamepad = self._create(UInput, caps, "jfremote gamepad")
+            return {
+                "keyboard": self._keyboard,
+                "mouse": self._mouse,
+                "gamepad": self._gamepad,
+            }[kind]
 
     @staticmethod
     def _create(uinput, caps, name):
@@ -103,3 +142,47 @@ class VirtualInput:
         if action in ("release", "full"):
             mouse.write(ecodes.EV_KEY, code, 0)
             mouse.syn()
+
+    def gamepad_button(self, button, pressed):
+        """Press (1) or release (0) a gamepad button."""
+        if button not in GAMEPAD_BUTTONS:
+            raise VirtualInputError(f"unknown gamepad button {button!r}")
+        ecodes = _evdev().ecodes
+        pad = self._device("gamepad")
+        pad.write(ecodes.EV_KEY, ecodes.ecodes[button], 1 if pressed else 0)
+        pad.syn()
+
+    def gamepad_state(self, lx, ly, rx, ry, lt, rt, hat_x, hat_y):
+        """Update all analog sticks, triggers, and D-pad hat in one sync."""
+        ecodes = _evdev().ecodes
+        pad = self._device("gamepad")
+        pad.write(ecodes.EV_ABS, ecodes.ABS_X, max(-32768, min(32767, int(lx))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_Y, max(-32768, min(32767, int(ly))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_RX, max(-32768, min(32767, int(rx))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_RY, max(-32768, min(32767, int(ry))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_Z, max(0, min(255, int(lt))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_RZ, max(0, min(255, int(rt))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_HAT0X, max(-1, min(1, int(hat_x))))
+        pad.write(ecodes.EV_ABS, ecodes.ABS_HAT0Y, max(-1, min(1, int(hat_y))))
+        pad.syn()
+
+    def gamepad_reset(self):
+        """Release all gamepad buttons and center all axes (safe if never opened)."""
+        if self._gamepad is None:
+            return
+        ecodes = _evdev().ecodes
+        pad = self._gamepad
+        for b in GAMEPAD_BUTTONS:
+            pad.write(ecodes.EV_KEY, ecodes.ecodes[b], 0)
+        for axis in (
+            ecodes.ABS_X,
+            ecodes.ABS_Y,
+            ecodes.ABS_RX,
+            ecodes.ABS_RY,
+            ecodes.ABS_Z,
+            ecodes.ABS_RZ,
+            ecodes.ABS_HAT0X,
+            ecodes.ABS_HAT0Y,
+        ):
+            pad.write(ecodes.EV_ABS, axis, 0)
+        pad.syn()

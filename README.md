@@ -11,6 +11,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
 - Windows for the app: `GET /api/windows`, `POST /api/windows/<id>/focus`, and `/ws/windows`, which streams the window list and live thumbnails (jff's `window-thumbnail`, sent as JPEG) only while a client keeps it open.
+- Gaming Mode: `/ws/game/<window id>` (needs the control permission) relays jff's `window-stream` as H.264 Annex-B access units (GPU VAAPI, or x264 when there is no VAAPI) to the app over the same pinned TLS (or Bluetooth) link. Query: `w`, `h` (box the picture fits), `fps` (up to 120), `bitrate` (kbps), `codec` (`auto`, `vaapi`, `x264`). The first message is JSON with the picture's size and encoder; every following binary message is one jff frame (`[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` big endian, flag 1 = keyframe, 2 = end, then the access unit). jfremote holds one jff IPC connection per stream, so jff stops encoding when the phone goes. Private apps' windows are never streamed.
 - Output scale: the app can ask for bigger (or smaller) monitors while it is connected, see below.
 - Panels: the app can ask for the PC's panels and bars to be hidden while it is connected, see below.
 - Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files from the phone (the share sheet, the Commands screen) into `~/Downloads`, or the folder set in the app or by `upload_dir`.

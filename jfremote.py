@@ -46,7 +46,7 @@ from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 
 import jfremote_bluetooth as bluetooth
 import jfremote_security as security
-from jff_ipc import Jff, JffError
+from jff_ipc import Jff, JffError, WindowStreamConn
 from virtual_input import VirtualInput
 
 jff = Jff()
@@ -1602,8 +1602,8 @@ layers = LayerHider(
 # --- windows: the app's window list, with live thumbnails ------------------------------------------
 
 # the picture sizes the app may ask for (px), and how often a window may be redrawn (per second)
-THUMB_MIN, THUMB_MAX = 120, 1000
-STREAM_FPS_MAX = 24
+THUMB_MIN, THUMB_MAX = 120, 1920
+STREAM_FPS_MAX = 60
 # a window whose picture did not change for a few rounds is only looked at this often (seconds)
 STREAM_IDLE_INTERVAL = 0.5
 # a window jff cannot draw (minimized, say) is left alone this long (seconds)
@@ -1830,6 +1830,112 @@ async def windows_stream():
         listener.cancel()
 
 
+# --- gaming mode: one window as an H.264 stream ----------------------------------------------------
+
+# what the app may ask for: the box the picture must fit (px), frames per second, bitrate (kbps)
+GAME_SIZE_MIN, GAME_SIZE_MAX = 320, 3840
+GAME_FPS_MAX = 120
+GAME_BITRATE_MIN, GAME_BITRATE_MAX = 500, 50000
+GAME_CODECS = ("auto", "vaapi", "x264")
+# a blocked read per running stream: its own threads, so a game cannot starve the thumbnails
+game_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-game")
+
+
+def open_game_stream(view_id, max_w, max_h, fps, bitrate, codec):
+    """Ask jff to encode a window (blocking: run in a thread). Private windows are never streamed."""
+    view = next((v for v in jff.windows() if v["id"] == view_id), None)
+    if view is None:
+        raise JffError(f"no window with id {view_id}")
+    if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
+        raise JffError("this window is private")
+    return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
+
+
+@app.websocket("/ws/game/<int:view_id>")
+async def game_stream(view_id):
+    """A window as H.264 for Gaming Mode, for as long as the app keeps this open.
+
+    Query: w, h (the box the picture must fit, px), fps, bitrate (kbps), codec (auto|vaapi|x264).
+
+    Server -> app: first a text message `{"stream": {width, height, fps, encoder, gpu}}` (or
+    `{"error": ...}` and a close), then one binary message per jff frame: the 20 byte header
+    `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big endian, flag 1 = keyframe, 2 = end of
+    stream) and the Annex-B access unit. Every keyframe carries SPS + PPS, and jff starts with one.
+
+    jff stops encoding when this socket closes. It needs the control permission, like the pad.
+    """
+    if not ip_in_allowed_range(websocket.remote_addr):
+        await websocket.close(code=1000)
+        return
+
+    device = g.device
+    security.notify_watching(device)
+    loop = asyncio.get_running_loop()
+    args = websocket.args
+    max_w = clamp_int(args.get("w"), GAME_SIZE_MIN, GAME_SIZE_MAX, 1920)
+    max_h = clamp_int(args.get("h"), GAME_SIZE_MIN, GAME_SIZE_MAX, 1080)
+    fps = clamp_int(args.get("fps"), 1, GAME_FPS_MAX, 60)
+    bitrate = clamp_int(args.get("bitrate"), GAME_BITRATE_MIN, GAME_BITRATE_MAX, 8000)
+    codec = args.get("codec") if args.get("codec") in GAME_CODECS else "auto"
+
+    try:
+        conn = await loop.run_in_executor(
+            game_pool, open_game_stream, view_id, max_w, max_h, fps, bitrate, codec
+        )
+    except JffError as e:
+        await websocket.send(json.dumps({"error": str(e)}))
+        await websocket.close(code=1011)
+        return
+
+    @copy_current_websocket_context
+    async def listen():
+        # nothing is asked of the app, but a closed socket only shows up while somebody receives
+        while True:
+            await websocket.receive()
+
+    listener = asyncio.ensure_future(listen())
+    try:
+        info = conn.info
+        await websocket.send(
+            json.dumps(
+                {
+                    "stream": {
+                        "width": info.get("width"),
+                        "height": info.get("height"),
+                        "fps": info.get("fps"),
+                        "encoder": info.get("encoder"),
+                        "gpu": info.get("gpu"),
+                    }
+                }
+            )
+        )
+        next_check = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 1.0
+                # revoked while playing: stop at once
+                if not security.session_valid(
+                    devices, device["id"], security.CONTROL, websocket.remote_addr
+                ):
+                    await websocket.close(code=1008)
+                    return
+            try:
+                frame, flags = await loop.run_in_executor(game_pool, conn.read_frame)
+            except OSError:
+                # the window closed (jff ends the stream) or jff went away
+                await websocket.send(json.dumps({"error": "The window stream ended"}))
+                await websocket.close(code=1000)
+                return
+            await websocket.send(frame)
+            if flags & 2:  # end of stream
+                await websocket.close(code=1000)
+                return
+    finally:
+        listener.cancel()
+        conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
+
+
 # --- dragging windows: hold a modifier and the left button while the pointer moves --------------
 
 DRAG_MODIFIERS = ("super", "alt", "ctrl", "shift")
@@ -1914,6 +2020,10 @@ async def handle_client():
     finally:
         scales.release(g.scale_session)
         layers.release(g.scale_session)
+        try:
+            keys.gamepad_reset()
+        except Exception:
+            pass
         # a phone that leaves mid-drag (screen off, wifi gone) must not leave keys held down
         if drag_modifier is not None:
             try:
@@ -1950,6 +2060,8 @@ async def websocket_session():
                 and '"move_cursor_rel"' not in message
                 and '"get_cursor_position"' not in message
                 and '"ping"' not in message
+                and '"gamepad_state"' not in message
+                and '"gamepad_button"' not in message
                 and '"set_clipboard"' not in message
                 and '"type_text"' not in message
             ):
@@ -2436,6 +2548,38 @@ async def websocket_session():
                     continue
                 if command == "voldown":
                     VolumeControl().voldown()
+                    continue
+
+                if command == "gamepad_button":
+                    if len(args) != 2:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for gamepad_button"})
+                        )
+                        continue
+                    try:
+                        keys.gamepad_button(args[0], int(args[1]))
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Gamepad button failed: {str(e)}"})
+                        )
+                    continue
+
+                if command == "gamepad_state":
+                    if len(args) != 8:
+                        await websocket.send(
+                            json.dumps({"error": "Invalid arguments for gamepad_state"})
+                        )
+                        continue
+                    try:
+                        keys.gamepad_state(*args)
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Gamepad state failed: {str(e)}"})
+                        )
+                    continue
+
+                if command == "gamepad_reset":
+                    keys.gamepad_reset()
                     continue
 
                 await websocket.send(

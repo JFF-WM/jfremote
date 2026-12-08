@@ -109,6 +109,80 @@ def _read_line(conn):
     return data.decode()
 
 
+class WindowStreamConn:
+    """One `window-stream` session over its own jff connection (framed H.264 access units).
+
+    jff stops the stream when this connection closes, so the stream cannot outlive jfremote or the
+    phone that asked for it. Each frame is `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big
+    endian) followed by `len` bytes of Annex-B H.264; flag 1 is a keyframe, flag 2 end of stream.
+    """
+
+    HEADER = 20
+
+    def __init__(self, view_id, fps=60, bitrate_kbps=8000, max_size=None, codec="auto", path=None):
+        words = ["window-stream", str(int(view_id)), "format=framed", f"fps={int(fps)}",
+                 f"bitrate={int(bitrate_kbps)}", f"codec={codec}"]
+        if max_size:
+            words.append(f"max={int(max_size[0])}x{int(max_size[1])}")
+        self._buf = b""
+        self._conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._conn.settimeout(10)  # starting the encoder can take a moment
+            self._conn.connect(path or socket_path())
+            # no shutdown(SHUT_WR): jff reads EOF as "the client left" and stops the stream
+            self._conn.sendall(" ".join(words).encode() + b"\n")
+            line = self._read_line()
+        except OSError as err:
+            self.close()
+            raise JffError(f"cannot talk to jff: {err}") from err
+        try:
+            self.info = json.loads(line)
+        except json.JSONDecodeError as err:
+            self.close()
+            raise JffError(f"bad reply from jff: {line!r}") from err
+        if not self.info.get("ok"):
+            self.close()
+            raise JffError(self.info.get("error", "window-stream failed"))
+        self._conn.settimeout(None)
+
+    def _read_line(self):
+        while b"\n" not in self._buf:
+            chunk = self._conn.recv(65536)
+            if not chunk:
+                raise OSError("jff closed the connection")
+            self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line.decode()
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self._conn.recv(max(65536, n - len(self._buf)))
+            if not chunk:
+                raise OSError("jff closed the stream")
+            self._buf += chunk
+        data, self._buf = self._buf[:n], self._buf[n:]
+        return data
+
+    def read_frame(self):
+        """The next frame as `(header + payload bytes, flags)`; blocking, run it in a thread."""
+        header = self._read_exact(self.HEADER)
+        length = int.from_bytes(header[0:4], "big")
+        flags = int.from_bytes(header[4:8], "big")
+        if length > 16 * 1024 * 1024:
+            raise OSError("absurd frame length from jff")
+        return header + self._read_exact(length), flags
+
+    def close(self):
+        try:
+            self._conn.shutdown(socket.SHUT_RDWR)  # also wakes a thread blocked in read_frame
+        except OSError:
+            pass
+        try:
+            self._conn.close()
+        except OSError:
+            pass
+
+
 class Jff:
     def __init__(self, path=None):
         self._path = path
