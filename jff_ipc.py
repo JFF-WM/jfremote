@@ -98,6 +98,17 @@ class _PointerStream:
                 raise _NoStream(reply["error"])
             # an error line for an earlier request: nothing to do about it here
 
+    def ping(self):
+        """Round trip to jff: its answer comes after every move sent before it."""
+        self.send("ping")
+        while True:
+            reply = json.loads(self._read_line())
+            if reply.get("ok") and reply.get("pong"):
+                return
+            if 'unknown command "ping"' in str(reply.get("error", "")):
+                raise JffError("this jff has no `ping` yet: update it")
+            # an error line for an earlier request: nothing to do about it here
+
 
 def _read_line(conn):
     data = b""
@@ -353,6 +364,11 @@ class Jff:
     def barrier(self):
         """Return once jff has handled every move sent so far (it only reads them in order)."""
         self._stream_call(lambda s: s.position(), kind="query")
+
+    def ping(self):
+        """Return once jff has answered `ping` (on the pointer stream: after every move sent before it)."""
+        if self._stream_call(lambda s: s.ping(), kind="query") is None:
+            self.request("ping")
 
     def cursor_known(self):
         """The position tracked without a pointer stream, or None. Never talks to jff."""

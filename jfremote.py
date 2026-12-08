@@ -2032,6 +2032,9 @@ async def handle_client():
                 print(f"drag: could not let go: {e}")
 
 
+jff_ping_tasks = set()  # running `jff_ping` answers (a task nobody holds can be collected)
+
+
 async def websocket_session():
     client_ip = websocket.remote_addr
 
@@ -2060,6 +2063,7 @@ async def websocket_session():
                 and '"move_cursor_rel"' not in message
                 and '"get_cursor_position"' not in message
                 and '"ping"' not in message
+                and '"jff_ping"' not in message
                 and '"gamepad_state"' not in message
                 and '"gamepad_button"' not in message
                 and '"set_clipboard"' not in message
@@ -2079,6 +2083,33 @@ async def websocket_session():
                 # lag diagnosis: the phone's round trip probe, answered at once (it waits in line behind the moves)
                 if command == "ping":
                     await websocket.send(json.dumps({"pong": args[0] if args else 0}))
+                    continue
+
+                # the app's connection test: a `ping` to jff itself, timed here. It runs beside the
+                # message loop, so a slow jff does not hold the moves behind it
+                if command == "jff_ping":
+                    token = args[0] if args else 0
+                    loop = asyncio.get_running_loop()
+
+                    @copy_current_websocket_context
+                    async def answer_jff_ping(token=token):
+                        started = time.monotonic()
+                        try:
+                            await loop.run_in_executor(None, jff.ping)
+                            reply = {
+                                "jff_pong": token,
+                                "jff_ms": round((time.monotonic() - started) * 1000, 2),
+                            }
+                        except Exception as e:
+                            reply = {"jff_pong": token, "failed": str(e)}
+                        try:
+                            await websocket.send(json.dumps(reply))
+                        except Exception:
+                            pass  # the phone went away meanwhile
+
+                    task = asyncio.ensure_future(answer_jff_ping())
+                    jff_ping_tasks.add(task)
+                    task.add_done_callback(jff_ping_tasks.discard)
                     continue
 
                 # Handle the get_cursor_position command
