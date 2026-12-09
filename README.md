@@ -52,7 +52,7 @@ refuses phones outside `local_network_range`.
 | `temporary_cursor_size`          | cursor size while you move the pointer from the phone (the app's Settings can choose another, it is asked for on every connect) |
 | `touchpad_speed`, `scroll_speed` | sent to the app                                       |
 | `upload_dir`                     | folder for files sent from the phone (default `~/Downloads`; the app's Settings can choose another) |
-| `upload_roots`                   | the only places a phone may write files in, the folder it chooses included (default `["~"]`) |
+| `upload_roots`                   | the only places a phone may write files in, the folder it chooses included (default: the upload folder only; the `scripts/` folder is never accepted) |
 | `output_scale_restore_delay`      | seconds to wait after the last phone disconnects before the monitors go back to their scale and the hidden panels come back (default 3, 0: at once) |
 | `bluetooth`                       | `true`: phones can also connect over Bluetooth (default off), see Bluetooth below |
 | `admin_port`                      | port of the admin page on 127.0.0.1 (default: the server's port + 1, `0`: no admin page), see Admin page below |

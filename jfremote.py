@@ -938,18 +938,21 @@ def upload_directory(folder=None):
 
     The phone's own choice wins (Settings > folder on the PC), then `upload_dir` of the ini, then
     ~/Downloads. A relative path is inside the home folder. Only folders inside `upload_roots` of the
-    ini (default: the home folder) are accepted, so a paired phone cannot write anywhere else.
+    ini (default: the folder files go to without a choice of the phone) are accepted, so a paired
+    phone cannot write anywhere else. The scripts folder is never accepted: a file put there can run.
     """
-    wanted = (
-        (folder or "").strip() or str(INI.get("upload_dir") or "").strip() or UPLOAD_DIR
-    )
+    default = str(INI.get("upload_dir") or "").strip() or UPLOAD_DIR
+    wanted = (folder or "").strip() or default
     wanted = os.path.expanduser(wanted)
     if not os.path.isabs(wanted):
         wanted = os.path.join(os.path.expanduser("~"), wanted)
     path = os.path.realpath(
         wanted
     )  # also resolves symlinks, so none can lead out of the roots
-    roots = INI.get("upload_roots", ["~"])
+    scripts = os.path.realpath(SCRIPTS_DIR)
+    if path == scripts or path.startswith(scripts + os.sep):
+        raise ValueError("files cannot be sent to the scripts folder")
+    roots = INI.get("upload_roots", [default])
     if isinstance(roots, str):
         roots = [roots]
     roots = [
@@ -1171,6 +1174,9 @@ async def launch_app():
 async def check_auth():
     # every route needs the token of a paired phone (and the permission for the route), except
     # the icon the menu loads from /static and /pair, which only works while `pair` has a pairing open
+    # a phone outside local_network_range is refused here too (the websockets check it themselves)
+    if not ip_in_allowed_range(request.remote_addr):
+        return jsonify({"error": "this address is not allowed"}), 403
     if request.method == "POST" and request.path == "/pair":
         return
     device, failure = security.check_request(
@@ -2202,7 +2208,8 @@ async def websocket_session():
                 await websocket.close(code=1008)
                 break
             # move_cursor, move_cursor_rel and get_cursor_position come many times a second from the touchpad and the air mouse: no log line
-            # set_clipboard and type_text carry what was copied or dictated: it must not end up in the log
+            # set_clipboard and type_text carry what was copied or dictated, press_key what was typed
+            # (a password, key by key) and upload_file a whole file: none of it must end up in the log
             if (
                 '"move_cursor"' not in message
                 and '"move_cursor_rel"' not in message
@@ -2214,6 +2221,8 @@ async def websocket_session():
                 and '"gamepad_button"' not in message
                 and '"set_clipboard"' not in message
                 and '"type_text"' not in message
+                and '"press_key"' not in message
+                and '"upload_file"' not in message
             ):
                 print(f"Received message: {message}")
 
