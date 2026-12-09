@@ -9,6 +9,7 @@ State lives in ~/.local/share/jfremote (JFREMOTE_STATE_DIR overrides it), mode 0
   devices.json        one entry per paired phone: only a hash of its token, never the token
   pairing.json        the pairing that `jfremote pair` has open right now (a hash of its code)
   auth.log            failed attempts, pairings and revocations
+  admin.json          the running server's admin page link, for `jfremote admin` (see jfremote_admin.py)
 """
 
 import argparse
@@ -286,6 +287,10 @@ class PairingClosed(Exception):
 
 class PairingRejected(Exception):
     """The code is wrong."""
+
+
+class PairingSetupError(Exception):
+    """A pairing cannot be opened: this PC's address is not known."""
 
 
 class DeviceStore:
@@ -787,32 +792,61 @@ def _print_qr(text):
         print(f"(could not draw the QR code: {e})")
 
 
-def cmd_pair(args, ini, store):
-    permissions = VIEW if args.view_only else CONTROL
-    host, others = (args.host, []) if args.host else _default_host(ini)
+def open_pairing(store, ini, permissions, host=None, port=None):
+    """Opens a pairing and returns what the QR carries.
+
+    A dict: `uri`, `host`, `port`, `fp`, `bt` (the Bluetooth adapter, "" without one), `bt_missing`
+    (Bluetooth is on in the ini but no adapter was found), `others` (more addresses of this PC),
+    `code` and `expires`. PairingSetupError when this PC's address cannot be found.
+    """
+    others = []
+    if not host:
+        host, others = _default_host(ini)
     # `bluetooth = true`: the QR also says which Bluetooth adapter to look for
     bt = ""
-    if ini.get("bluetooth") is True:
+    bluetooth_on = ini.get("bluetooth") is True
+    if bluetooth_on:
         from jfremote_bluetooth import adapter_address
 
         bt = adapter_address()
-        if not bt:
-            print("Warning: bluetooth is on in the ini, but no Bluetooth adapter was found (bluetoothctl show)")
     if not host and bt:
         # no network at all: the phone only needs a name for this PC, it connects by Bluetooth
         host = bt
     if not host:
-        print("Could not find this PC's address: pass it with --host")
-        return 1
-    port = args.port or DEFAULT_PORT
+        raise PairingSetupError("Could not find this PC's address: pass it with --host")
+    port = port or DEFAULT_PORT
     _, _, fp = ensure_certificate()
     code, expires = store.start_pairing(permissions)
-    code_hash = hash_token(code)
     uri = "jfremote://pair?" + urllib.parse.urlencode(
         {"v": 1, "host": host, "port": port, "fp": fp, "code": code, **({"bt": bt} if bt else {})}
     )
+    return {
+        "uri": uri,
+        "host": host,
+        "port": port,
+        "fp": fp,
+        "bt": bt,
+        "bt_missing": bluetooth_on and not bt,
+        "others": others,
+        "code": code,
+        "expires": expires,
+    }
+
+
+def cmd_pair(args, ini, store):
+    permissions = VIEW if args.view_only else CONTROL
+    try:
+        info = open_pairing(store, ini, permissions, args.host, args.port)
+    except PairingSetupError as e:
+        print(e)
+        return 1
+    host, port, fp, bt = info["host"], info["port"], info["fp"], info["bt"]
+    others, expires, uri = info["others"], info["expires"], info["uri"]
+    code_hash = hash_token(info["code"])
     before = {d["id"] for d in store.all()}
 
+    if info["bt_missing"]:
+        print("Warning: bluetooth is on in the ini, but no Bluetooth adapter was found (bluetoothctl show)")
     print(f"Pairing a phone with {permissions} access. Scan this in the jfconnect app (Settings):\n")
     _print_qr(uri)
     print(f"\nOr paste this link in the app:\n{uri}\n")
@@ -886,6 +920,31 @@ def cmd_access(args, ini, store):
     return 0
 
 
+def admin_info_path():
+    """Where the running server leaves the admin page's link (see jfremote_admin.py)."""
+    return state_dir() / "admin.json"
+
+
+def cmd_admin(args, ini, store):
+    try:
+        info = json.loads(admin_info_path().read_text())
+        pid, url = int(info["pid"]), str(info["url"])
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            pass  # it runs, as another user
+    except (OSError, ValueError, KeyError, TypeError):
+        print("The admin page is not running: start jfremote first (admin_port = 0 in the ini turns it off).")
+        return 1
+    print(f"Admin page: {url}")
+    print("The link works once, run this command again for a new one.")
+    if not args.no_open:
+        import webbrowser
+
+        webbrowser.open(url)
+    return 0
+
+
 def cli_main(argv, ini_paths=None):
     parser = argparse.ArgumentParser(
         prog="jfremote.py",
@@ -910,6 +969,10 @@ def cli_main(argv, ini_paths=None):
     access.add_argument("device", help="its id or name")
     access.add_argument("level", choices=PERMISSIONS, help="view: windows only, control: everything")
     access.set_defaults(run=cmd_access)
+
+    admin = sub.add_parser("admin", help="open the admin page of the running server in the browser")
+    admin.add_argument("--no-open", action="store_true", help="only print the link")
+    admin.set_defaults(run=cmd_admin)
 
     args = parser.parse_args(argv)
     ini = load_ini(

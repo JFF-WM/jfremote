@@ -1,7 +1,7 @@
 import sys
 
 if __name__ == "__main__" and len(sys.argv) > 1:
-    # `python jfremote.py pair|devices|revoke|access`: no jff, uinput or GTK needed for these
+    # `python jfremote.py pair|devices|revoke|access|admin`: no jff, uinput or GTK needed for these
     from jfremote_security import cli_main
 
     sys.exit(cli_main(sys.argv[1:]))
@@ -44,6 +44,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 
+import jfremote_admin
 import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_security as security
@@ -79,6 +80,27 @@ async def remember_output_scales():
 async def recover_hidden_layers():
     # panels an earlier run left hidden (it was killed) come back before any phone connects
     await asyncio.get_running_loop().run_in_executor(None, layers.start)
+
+
+@app.before_serving
+async def start_admin_page():
+    global admin_stop, admin_task
+    if not ADMIN_PORT:
+        return
+    site = jfremote_admin.AdminSite(devices, INI, jfremote_port, ADMIN_PORT)
+    admin_stop = asyncio.Event()
+    admin_task = asyncio.ensure_future(jfremote_admin.run(site, admin_stop))
+
+
+@app.after_serving
+async def stop_admin_page():
+    if admin_stop is None:
+        return
+    admin_stop.set()
+    try:
+        await asyncio.wait_for(admin_task, 3)
+    except Exception as e:
+        print(f"admin page: did not stop cleanly: {e}")
 
 
 @app.after_serving
@@ -136,6 +158,17 @@ CERT_FILE, KEY_FILE, CERT_FINGERPRINT = security.ensure_certificate()
 BLUETOOTH = INI.get("bluetooth") is True
 devices = security.DeviceStore()
 attempts = security.AttemptLimiter()
+# the admin page listens on 127.0.0.1 only: `admin_port` in the ini, the server's port + 1 by default, 0 turns it off
+ADMIN_PORT = jfremote_port + 1
+try:
+    ADMIN_PORT = int(INI.get("admin_port", ADMIN_PORT))
+except (TypeError, ValueError):
+    print("Info: admin_port in jfremote.ini is not a number, the admin page uses the default")
+if not 0 <= ADMIN_PORT <= 65535 or ADMIN_PORT == jfremote_port:
+    print(f"Info: admin_port {ADMIN_PORT} cannot be used, the admin page is off")
+    ADMIN_PORT = 0
+admin_stop = None
+admin_task = None
 
 
 # --- lag diagnosis ---------------------------------------------------------------------------------
@@ -414,6 +447,7 @@ class WheelScroller:
         loop = asyncio.get_running_loop()
         try:
             while self._pending:
+                await mover.settle()  # the pointer is where the finger was before the wheel turns
                 total, self._pending = self._pending, 0
                 direction = "down" if total > 0 else "up"
                 left = abs(total)
@@ -429,6 +463,42 @@ class WheelScroller:
 
 
 scroller = WheelScroller()
+
+
+WINDOW_RECT_SECONDS = 0.5  # how long a window's position is trusted (it can be moved meanwhile)
+window_rects = {}  # window id -> (when, (x, y, width, height))
+
+
+def _read_window_rect(view_id):
+    """Where a window is in the shared space (blocking: run in a thread), None when it is gone."""
+    view = next((v for v in jff.windows() if v["id"] == view_id), None)
+    if view is None:
+        return None
+    try:
+        return (
+            float(view["x"]),
+            float(view["y"]),
+            float(view["width"]),
+            float(view["height"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+async def window_rect(view_id):
+    """(x, y, width, height) of a window, looked up again when the last answer is old."""
+    now = time.monotonic()
+    cached = window_rects.get(view_id)
+    if cached is not None and now - cached[0] < WINDOW_RECT_SECONDS:
+        return cached[1]
+    rect = await asyncio.get_running_loop().run_in_executor(
+        None, _read_window_rect, view_id
+    )
+    if rect is None:
+        window_rects.pop(view_id, None)
+    else:
+        window_rects[view_id] = (now, rect)
+    return rect
 
 # the buttons jff clicks itself, the others go through uinput
 JFF_CLICKS = {"BTN_LEFT": "left", "BTN_RIGHT": "right", "BTN_MIDDLE": "middle"}
@@ -2138,6 +2208,7 @@ async def websocket_session():
                 and '"move_cursor_rel"' not in message
                 and '"get_cursor_position"' not in message
                 and '"ping"' not in message
+                and '"window_pointer"' not in message
                 and '"jff_ping"' not in message
                 and '"gamepad_state"' not in message
                 and '"gamepad_button"' not in message
@@ -2249,6 +2320,36 @@ async def websocket_session():
                     continue
 
                 # Handle the move_cursor command
+                # View mode: the pointer at a point of a window, as fractions of its size
+                # (0 to 1, from the top left): args are [window id, fx, fy]. The window is looked up
+                # here, so a window that was moved or resized in the meantime is still hit.
+                if command == "window_pointer":
+                    try:
+                        view_id, fx, fy = args
+                        if not all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(v)
+                            for v in (view_id, fx, fy)
+                        ):
+                            raise ValueError("numbers expected")
+                        rect = await window_rect(int(view_id))
+                        if rect is None:
+                            await websocket.send(
+                                json.dumps({"error": "The window is gone"})
+                            )
+                            continue
+                        x, y, w, h = rect
+                        fx = min(1.0, max(0.0, fx))
+                        fy = min(1.0, max(0.0, fy))
+                        # no reply on success: a drag sends it many times a second
+                        mover.move(x + fx * (w - 1), y + fy * (h - 1))
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to move cursor: {str(e)}"})
+                        )
+                    continue
+
                 if command == "move_cursor":
                     if len(args) != 2:
                         await websocket.send(
@@ -2637,6 +2738,7 @@ async def websocket_session():
                             await mover.settle()
                             jff.click(JFF_CLICKS[button])
                         else:
+                            await mover.settle()  # a held button starts where the pointer was sent
                             keys.click(button, action)
                         await websocket.send(
                             json.dumps(

@@ -13,6 +13,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 - Windows for the app: `GET /api/windows`, `POST /api/windows/<id>/focus`, and `/ws/windows`, which streams the window list and live thumbnails (jff's `window-thumbnail`, sent as JPEG) only while a client keeps it open.
 - Gaming Mode: `/ws/game/<window id>` (needs the control permission) relays jff's `window-stream` as H.264 Annex-B access units (GPU VAAPI, or x264 when there is no VAAPI) to the app over the same pinned TLS (or Bluetooth) link. Query: `w`, `h` (box the picture fits), `fps` (up to 120), `bitrate` (kbps), `codec` (`auto`, `vaapi`, `x264`). The first message is JSON with the picture's size and encoder; every following binary message is one jff frame (`[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` big endian, flag 1 = keyframe, 2 = end, then the access unit). jfremote holds one jff IPC connection per stream, so jff stops encoding when the phone goes. Private apps' windows are never streamed.
 - Window sound: `/ws/audio/<window id>` (needs the control permission) sends the sound of one window as raw PCM (`{"audio": {rate, channels, format}}` first, then binary messages of 16 bit little endian interleaved samples, 48 kHz stereo, about 10 ms each; nothing while the window is silent). `jfremote_audio.py` records the window's PipeWire/PulseAudio streams with `parec --monitor-stream`, found by the window's pid (a browser's sound comes from a child process, so its parents are looked at too) or, failing that, by `app_id`. Needs `pactl` and `parec`. Try it with `python jfremote_audio.py <pid> [app_id] --record`. Private apps' windows are never captured.
+- View mode: the `window_pointer` websocket command (`[window id, fx, fy]`, fractions of the window's width and height from its top left) puts the pointer at that point of the window, looked up in jff's window list (at most every 0.5 s) so a window that moved is still hit. The app follows it with `click_button` and `scroll`; scroll and held buttons wait until jff has handled the moves sent before them. The real pointer of the PC moves: the window has to be visible, and a mouse in use at the same time fights the phone.
 - Output scale: the app can ask for bigger (or smaller) monitors while it is connected, see below.
 - Panels: the app can ask for the PC's panels and bars to be hidden while it is connected, see below.
 - Opens streaming sites in the browser, runs the scripts in `scripts/`, receives files from the phone (the share sheet, the Commands screen) into `~/Downloads`, or the folder set in the app or by `upload_dir`.
@@ -54,6 +55,20 @@ refuses phones outside `local_network_range`.
 | `upload_roots`                   | the only places a phone may write files in, the folder it chooses included (default `["~"]`) |
 | `output_scale_restore_delay`      | seconds to wait after the last phone disconnects before the monitors go back to their scale and the hidden panels come back (default 3, 0: at once) |
 | `bluetooth`                       | `true`: phones can also connect over Bluetooth (default off), see Bluetooth below |
+| `admin_port`                      | port of the admin page on 127.0.0.1 (default: the server's port + 1, `0`: no admin page), see Admin page below |
+
+## Admin page
+
+`python jfremote.py admin` opens a page in your browser to see and manage the paired phones: the list
+(name, access, last seen, last address), revoke, switch a phone between view and control, add a phone
+with a QR code (one-time code, countdown, and a message when the phone has paired) and the tail of
+`auth.log`. It does what `devices`, `revoke`, `access` and `pair` do on the command line, and a change
+shows at once in the running server.
+
+- It listens on `127.0.0.1:admin_port` only, a port of its own. A phone cannot reach it, not over the network and not over Bluetooth (the Bluetooth link only forwards to the main port).
+- `admin` prints and opens a link with a token. The token works once and is swapped for a session cookie (HttpOnly, SameSite=Strict); run `admin` again for a new link. Requests must come from 127.0.0.1 with the page's own Host and Origin, and every change carries the session's CSRF token.
+- A pairing opened here replaces one that `pair` has open, and the other way round.
+- The link is kept in `~/.local/share/jfremote/admin.json` while the server runs.
 
 ## Bluetooth
 
