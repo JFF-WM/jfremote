@@ -2500,15 +2500,19 @@ DRAG_MODIFIERS = ("super", "alt", "ctrl", "shift")
 DRAG_IDLE_SECONDS = (
     30  # a drag nobody moves is let go (the phone may be gone without a goodbye)
 )
-drag_modifier = (
-    None  # the modifier that is held down right now, None when no drag is going
-)
+# What is held down right now, None when no drag is going: a modifier (a window drag, with the
+# left button) or PLAIN_DRAG, the left button alone (drawing, drag and drop in view mode).
+drag_modifier = None
+PLAIN_DRAG = "button"
 
 
 def _drag_press(modifier):
     # jff refuses to hold what is already held (a drag left over from a crashed server, say), and
     # both releases are safe to run when nothing is held
     jff.click_release("left")
+    if modifier == PLAIN_DRAG:
+        jff.click_hold("left")
+        return
     jff.release_key(modifier)
     jff.hold_key(modifier)
     try:
@@ -2524,12 +2528,13 @@ def _drag_release(modifier):
     try:
         jff.click_release("left")
     finally:
-        jff.release_key(modifier)
+        if modifier != PLAIN_DRAG:
+            jff.release_key(modifier)
 
 
 async def start_drag(modifier):
     global drag_modifier
-    if modifier not in DRAG_MODIFIERS:
+    if modifier != PLAIN_DRAG and modifier not in DRAG_MODIFIERS:
         raise ValueError(f"modifier must be one of {', '.join(DRAG_MODIFIERS)}")
     if drag_modifier is not None:
         await stop_drag()
@@ -2831,6 +2836,7 @@ async def websocket_session(session_id):
                 and '"get_cursor_position"' not in message
                 and '"ping"' not in message
                 and '"window_pointer"' not in message
+                and '"window_pointer_drag"' not in message
                 and '"jff_ping"' not in message
                 and '"gamepad_state"' not in message
                 and '"gamepad_button"' not in message
@@ -3035,6 +3041,51 @@ async def websocket_session(session_id):
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to move cursor: {str(e)}"})
+                        )
+                    continue
+
+                # View mode: hold the left button while the finger is down on the window, for
+                # drawing with a pen or drag and drop. Args are [window id, fx, fy, phase], phase
+                # is "start" (pointer to the point, button down), "move" (pointer follows) or "end"
+                # (button up; fx and fy are not used). No modifier is held: that is `drag_start`.
+                if command == "window_pointer_drag":
+                    try:
+                        view_id, fx, fy, phase = args
+                        if phase not in ("start", "move", "end"):
+                            raise ValueError("phase must be start, move or end")
+                        if phase == "end":
+                            # only a drag of this kind: a window drag from the touch area stays
+                            if drag_modifier == PLAIN_DRAG:
+                                await stop_drag()
+                            continue
+                        if phase == "move" and drag_modifier != PLAIN_DRAG:
+                            continue  # a move that arrives after the end
+                        if not all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(v)
+                            for v in (view_id, fx, fy)
+                        ):
+                            raise ValueError("numbers expected")
+                        rect = await window_rect(int(view_id), device)
+                        if rect is None:
+                            if phase == "move":
+                                await stop_drag()  # the window is gone: do not keep the button down
+                            await websocket.send(
+                                json.dumps(
+                                    {"error": "The window is gone or not allowed"}
+                                )
+                            )
+                            continue
+                        x, y, w, h = rect
+                        fx = min(1.0, max(0.0, fx))
+                        fy = min(1.0, max(0.0, fy))
+                        mover.move(x + fx * (w - 1), y + fy * (h - 1))
+                        if phase == "start":
+                            await start_drag(PLAIN_DRAG)  # waits for the move, then presses
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to drag: {str(e)}"})
                         )
                     continue
 
