@@ -65,10 +65,15 @@ async def follow_jff_clicks():
     jff.follow_clicks()
 
 
+bluetooth_service = None
+
+
 @app.before_serving
 async def start_bluetooth():
+    global bluetooth_service
     if BLUETOOTH:
-        bluetooth.BluetoothService(BIND_ADDRESS, jfremote_port).start()
+        bluetooth_service = bluetooth.BluetoothService(BIND_ADDRESS, jfremote_port)
+        bluetooth_service.start()
 
 
 @app.before_serving
@@ -88,7 +93,9 @@ async def start_admin_page():
     global admin_stop, admin_task
     if not ADMIN_PORT:
         return
-    site = jfremote_admin.AdminSite(devices, INI, jfremote_port, ADMIN_PORT)
+    site = jfremote_admin.AdminSite(
+        devices, INI, jfremote_port, ADMIN_PORT, control=server_control
+    )
     admin_stop = asyncio.Event()
     admin_task = asyncio.ensure_future(jfremote_admin.run(site, admin_stop))
 
@@ -107,6 +114,7 @@ async def stop_admin_page():
 @app.after_serving
 async def save_device_state():
     devices.flush()
+    clear_active_clients()
     # leave the monitors as they were found, whatever the phones asked for
     scales.shutdown()
     layers.shutdown()
@@ -152,6 +160,48 @@ if INI.get("api_token"):
     )
 # windows of these apps (app ids, * and ? allowed) are never captured: the app shows a placeholder
 PRIVATE_APPS = security.parse_private_apps(INI.get("private_apps"))
+# what the admin page added or removed (the ini is left alone): kept across restarts
+PRIVATE_APPS_FILE = security.state_dir() / "private_apps.json"
+
+
+def load_private_apps_overrides():
+    """Applies private_apps.json (patterns added or removed from the admin page) on top of the ini's list."""
+    try:
+        data = json.loads(PRIVATE_APPS_FILE.read_text(encoding="utf-8"))
+        added = security.parse_private_apps(data.get("added"))
+        removed = security.parse_private_apps(data.get("removed"))
+    except (OSError, ValueError, AttributeError):
+        return [], []
+    for pattern in added:
+        if pattern not in PRIVATE_APPS:
+            PRIVATE_APPS.append(pattern)
+    PRIVATE_APPS[:] = [p for p in PRIVATE_APPS if p not in removed]
+    return added, removed
+
+
+_PRIVATE_ADDED, _PRIVATE_REMOVED = load_private_apps_overrides()
+
+
+def save_private_apps_overrides(action, pattern):
+    """Remembers one add or remove of the admin page. Best effort: the change is live either way."""
+    added, removed = _PRIVATE_ADDED, _PRIVATE_REMOVED
+    if action == "add":
+        if pattern not in added:
+            added.append(pattern)
+        if pattern in removed:
+            removed.remove(pattern)
+    else:
+        if pattern in added:
+            added.remove(pattern)
+        if pattern not in removed:
+            removed.append(pattern)
+    try:
+        security._write_private(
+            PRIVATE_APPS_FILE,
+            json.dumps({"added": added, "removed": removed}, indent=2).encode(),
+        )
+    except OSError as e:
+        print(f"private apps: not saved: {e}")
 # the address the server listens on: an IP or an interface name (empty: every interface)
 BIND_ADDRESS = security.resolve_bind(INI.get("bind_address"))
 CERT_FILE, KEY_FILE, CERT_FINGERPRINT = security.ensure_certificate()
@@ -165,7 +215,9 @@ ADMIN_PORT = jfremote_port + 1
 try:
     ADMIN_PORT = int(INI.get("admin_port", ADMIN_PORT))
 except (TypeError, ValueError):
-    print("Info: admin_port in jfremote.ini is not a number, the admin page uses the default")
+    print(
+        "Info: admin_port in jfremote.ini is not a number, the admin page uses the default"
+    )
 if not 0 <= ADMIN_PORT <= 65535 or ADMIN_PORT == jfremote_port:
     print(f"Info: admin_port {ADMIN_PORT} cannot be used, the admin page is off")
     ADMIN_PORT = 0
@@ -449,7 +501,9 @@ class WheelScroller:
         loop = asyncio.get_running_loop()
         try:
             while self._pending:
-                await mover.settle()  # the pointer is where the finger was before the wheel turns
+                await (
+                    mover.settle()
+                )  # the pointer is where the finger was before the wheel turns
                 total, self._pending = self._pending, 0
                 direction = "down" if total > 0 else "up"
                 left = abs(total)
@@ -467,7 +521,9 @@ class WheelScroller:
 scroller = WheelScroller()
 
 
-WINDOW_RECT_SECONDS = 0.5  # how long a window's position is trusted (it can be moved meanwhile)
+WINDOW_RECT_SECONDS = (
+    0.5  # how long a window's position is trusted (it can be moved meanwhile)
+)
 window_rects = {}  # window id -> (when, (x, y, width, height))
 
 
@@ -501,6 +557,7 @@ async def window_rect(view_id):
     else:
         window_rects[view_id] = (now, rect)
     return rect
+
 
 # the buttons jff clicks itself, the others go through uinput
 JFF_CLICKS = {"BTN_LEFT": "left", "BTN_RIGHT": "right", "BTN_MIDDLE": "middle"}
@@ -1190,6 +1247,8 @@ async def check_auth():
     # every route needs the token of a paired phone (and the permission for the route), except
     # the icon the menu loads from /static and /pair, which only works while `pair` has a pairing open
     # a phone outside local_network_range is refused here too (the websockets check it themselves)
+    if server_control.paused and not request.path.startswith("/static/"):
+        return jsonify({"error": "jfremote is paused on the PC"}), 503
     if not ip_in_allowed_range(request.remote_addr):
         return jsonify({"error": "this address is not allowed"}), 403
     if request.method == "POST" and request.path == "/pair":
@@ -1215,6 +1274,8 @@ async def check_auth():
 @app.before_websocket
 async def check_ws_auth():
     # before_request does not run for websockets: without this /ws was open to the whole subnet
+    if server_control.paused:
+        abort(503)
     device, failure = security.check_request(
         devices,
         attempts,
@@ -1691,6 +1752,220 @@ layers = LayerHider(
 )
 
 
+def get_scripts_list():
+    scripts = []
+    if not os.path.isdir(SCRIPTS_DIR):
+        return scripts
+    for filename in sorted(os.listdir(SCRIPTS_DIR)):
+        if filename.endswith(".py"):
+            script_path = os.path.join(SCRIPTS_DIR, filename)
+            try:
+                with open(script_path, "r", encoding="utf-8", errors="replace") as file:
+                    content = file.read()
+            except OSError:
+                continue
+            label_match = re.search(r"LABEL:\s*(.*)", content)
+            label = (
+                label_match.group(1).strip()
+                if label_match
+                else filename.replace(".py", "")
+            )
+            scripts.append({"filename": filename, "label": label})
+    return scripts
+
+
+def run_script_file(filename):
+    path = security.script_path(SCRIPTS_DIR, filename)
+    if path is None:
+        raise FileNotFoundError(f"Script not found: {filename}")
+    subprocess.Popen([sys.executable, path])
+    return filename
+
+
+def switch_monitor(name, op):
+    if op not in ("on", "off", "toggle") or not MONITOR_NAME.match(name):
+        raise ValueError("bad monitor or operation")
+    reply = jff.output_enable(op, name)
+    enabled = bool(reply.get("enabled"))
+    if enabled:
+        switched_off.pop(plain_monitor_name(name), None)
+    else:
+        switched_off[plain_monitor_name(name)] = name
+    return {"name": name, "enabled": enabled}
+
+
+class ServerControl:
+    """In-process control bridge exposed only to the local 127.0.0.1 admin server."""
+
+    def __init__(self):
+        self.paused = False
+        self._lock = threading.Lock()
+        self._sessions = {}  # session_id -> dict(meta + asyncio Task)
+
+    def register_session(self, device, kind, ip, detail=""):
+        sid = uuid.uuid4().hex[:12]
+        entry = {
+            "id": sid,
+            "device_id": device["id"],
+            "device_name": device["name"],
+            "kind": kind,
+            "ip": ip or "",
+            "detail": detail,
+            "started": time.time(),
+            "task": asyncio.current_task(),
+        }
+        with self._lock:
+            self._sessions[sid] = entry
+        return sid
+
+    def unregister_session(self, sid):
+        with self._lock:
+            self._sessions.pop(sid, None)
+
+    def active_sessions(self):
+        with self._lock:
+            items = list(self._sessions.values())
+        return [
+            {k: v for k, v in s.items() if k != "task"}
+            for s in sorted(items, key=lambda x: x["started"])
+        ]
+
+    def kick_session(self, sid):
+        with self._lock:
+            entry = self._sessions.get(sid)
+        if not entry:
+            return False
+        task = entry.get("task")
+        if task and not task.done():
+            task.cancel()
+        security.log_event(
+            f"admin kicked session={sid} kind={entry['kind']} device={entry['device_name']}"
+        )
+        return True
+
+    def kick_device(self, device_id):
+        with self._lock:
+            sids = [
+                sid
+                for sid, entry in self._sessions.items()
+                if entry["device_id"] == device_id
+            ]
+        return sum(1 for sid in sids if self.kick_session(sid))
+
+    def kick_all(self):
+        with self._lock:
+            sids = list(self._sessions)
+        return sum(1 for sid in sids if self.kick_session(sid))
+
+    async def set_paused(self, paused):
+        self.paused = bool(paused)
+        kicked = 0
+        if self.paused:
+            kicked = self.kick_all()
+            await self.restore_desktop()
+            security.log_event("admin paused remote access")
+        else:
+            security.log_event("admin resumed remote access")
+        return {"paused": self.paused, "kicked": kicked}
+
+    async def restore_desktop(self):
+        loop = asyncio.get_running_loop()
+        if drag_modifier is not None:
+            try:
+                await stop_drag()
+            except Exception as e:
+                print(f"restore: could not stop drag: {e}")
+
+        def _restore_sync():
+            scales.shutdown()
+            layers.shutdown()
+            reset_cursor_size()
+            try:
+                keys.gamepad_reset()
+            except Exception:
+                pass
+
+        await loop.run_in_executor(None, _restore_sync)
+        security.log_event("admin restored desktop state (scales/panels/cursor)")
+        return {"restored": True}
+
+    def list_private_apps(self):
+        return list(PRIVATE_APPS)
+
+    def update_private_apps(self, action, pattern):
+        cleaned = str(pattern or "").strip().lower()
+        if not cleaned or len(cleaned) > 120:
+            raise ValueError("invalid app pattern")
+        if action == "add":
+            if cleaned not in PRIVATE_APPS:
+                PRIVATE_APPS.append(cleaned)
+                security.log_event(f"admin added private app pattern={cleaned}")
+            save_private_apps_overrides("add", cleaned)
+        elif action == "remove":
+            if cleaned in PRIVATE_APPS:
+                PRIVATE_APPS.remove(cleaned)
+                security.log_event(f"admin removed private app pattern={cleaned}")
+            save_private_apps_overrides("remove", cleaned)
+        else:
+            raise ValueError("action must be add or remove")
+        return list(PRIVATE_APPS)
+
+    def set_cursor_size_value(self, size):
+        set_temporary_cursor_size(size)
+        return TEMPORARY_CURSOR_SIZE
+
+    def list_monitors(self):
+        return list_monitors()
+
+    def switch_monitor(self, name, op):
+        return switch_monitor(name, op)
+
+    def list_scripts(self):
+        return get_scripts_list()
+
+    def run_script(self, filename):
+        return run_script_file(filename)
+
+    def unlock_ip(self, ip=None):
+        cleared = attempts.unlock(ip)
+        security.log_event(f"admin cleared lockouts ({ip or 'all'}, removed={cleared})")
+        return cleared
+
+    def status(self):
+        bt_adapter = bluetooth.adapter_address() if BLUETOOTH else ""
+        return {
+            "now": time.time(),
+            "port": jfremote_port,
+            "admin_port": ADMIN_PORT,
+            "bind_address": BIND_ADDRESS,
+            "host": get_local_ip() or BIND_ADDRESS,
+            "fingerprint": CERT_FINGERPRINT,
+            "paused": self.paused,
+            "sessions": self.active_sessions(),
+            "overrides": {
+                "scales_active": bool(scales._changed),
+                "scales_holders": len(scales._holders),
+                "layers_hidden": bool(layers._hidden),
+                "dragging": drag_modifier,
+            },
+            "bluetooth": {
+                "enabled": bool(BLUETOOTH),
+                "registered": bool(bluetooth_service and bluetooth_service.registered),
+                "adapter": bt_adapter,
+                "active_links": bluetooth_service.active_links
+                if bluetooth_service
+                else 0,
+                "max_links": bluetooth_service.max_links if bluetooth_service else 0,
+            },
+            "private_apps": list(PRIVATE_APPS),
+            "cursor_size": TEMPORARY_CURSOR_SIZE,
+            "locked_ips": attempts.locked_ips(),
+        }
+
+
+server_control = ServerControl()
+
+
 # --- windows: the app's window list, with live thumbnails ------------------------------------------
 
 # the picture sizes the app may ask for (px), and how often a window may be redrawn (per second)
@@ -1733,7 +2008,9 @@ def take_thumbnail(view_id, max_w, max_h):
     converting it. Blocking: run in a thread.
     """
     # with private_apps set a picture of the whole container would show its private members
-    path = jff.window_thumbnail(view_id, max_w, max_h, whole_container_ok=not PRIVATE_APPS)
+    path = jff.window_thumbnail(
+        view_id, max_w, max_h, whole_container_ok=not PRIVATE_APPS
+    )
     try:
         png = Path(path).read_bytes()
     finally:
@@ -1864,6 +2141,7 @@ async def windows_stream():
     still = {}  # window id -> rounds in a row it did not change
     sent_list = None
     next_list = 0.0
+    sid = server_control.register_session(device, "windows", websocket.remote_addr)
     try:
         while True:
             started = time.monotonic()
@@ -1919,6 +2197,7 @@ async def windows_stream():
 
             await asyncio.sleep(max(0.01, frame_time - (time.monotonic() - started)))
     finally:
+        server_control.unregister_session(sid)
         lagwatch.windows_streams -= 1
         listener.cancel()
 
@@ -1952,7 +2231,11 @@ def limit_streams(kind):
         async def wrapper(*args, **kwargs):
             device_id = g.device["id"]
             if not stream_slots.acquire(device_id, kind):
-                await websocket.send(json.dumps({"error": f"too many {kind} streams open from this device"}))
+                await websocket.send(
+                    json.dumps(
+                        {"error": f"too many {kind} streams open from this device"}
+                    )
+                )
                 await websocket.close(code=1008)
                 return
             try:
@@ -2009,6 +2292,9 @@ async def game_stream(view_id):
             await websocket.receive()
 
     listener = asyncio.ensure_future(listen())
+    sid = server_control.register_session(
+        device, "game", websocket.remote_addr, detail=f"window #{view_id}"
+    )
     try:
         info = conn.info
         await websocket.send(
@@ -2047,6 +2333,7 @@ async def game_stream(view_id):
                 await websocket.close(code=1000)
                 return
     finally:
+        server_control.unregister_session(sid)
         listener.cancel()
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
 
@@ -2093,6 +2380,9 @@ async def audio_stream(view_id):
 
     listener = asyncio.ensure_future(listen())
     audio = window_audio.WindowAudio(pid, app_id)
+    sid = server_control.register_session(
+        device, "audio", websocket.remote_addr, detail=f"window #{view_id}"
+    )
     try:
         await websocket.send(
             json.dumps(
@@ -2122,6 +2412,7 @@ async def audio_stream(view_id):
                 await websocket.send(chunk)
             await asyncio.sleep(window_audio.TICK)
     finally:
+        server_control.unregister_session(sid)
         listener.cancel()
         audio.close()  # stops the recordings (parec) of this window
 
@@ -2201,13 +2492,187 @@ async def _drag_watchdog():
             return
 
 
+ACTIVE_CLIENTS = {}
+ACTIVE_CLIENTS_LOCK = threading.Lock()
+JFREMOTE_CLIENTS_FILE = (
+    Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "jfremote_clients.json"
+)
+CLIENT_METADATA_FILE = security.state_dir() / "client_metadata.json"
+
+
+def resolve_arp_mac(ip):
+    """Look up a peer's MAC address from the kernel ARP/neighbor table. Blocking."""
+    if not ip or ip in ("127.0.0.1", "::1") or ip.startswith("127."):
+        return None
+    try:
+        with open("/proc/net/arp", "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4 and parts[0] == ip:
+                    mac = parts[3].lower()
+                    if mac != "00:00:00:00:00:00" and parts[2] != "0x0":
+                        return mac
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            ["ip", "neigh", "show", ip],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+        match = re.search(r"\blladdr\s+([0-9a-fA-F:]{17})\b", res.stdout)
+        if match:
+            return match.group(1).lower()
+    except Exception:
+        pass
+    return None
+
+
+def bt_peer_mac():
+    """Best-effort lookup of the connected Bluetooth phone's MAC address. Blocking."""
+    for obj in (bluetooth_service, bluetooth):
+        if obj is None:
+            continue
+        for attr in ("peer_mac", "client_mac", "connected_mac"):
+            val = getattr(obj, attr, None)
+            mac = val() if callable(val) else val
+            if isinstance(mac, str) and mac:
+                return mac.lower()
+    try:
+        res = subprocess.run(
+            ["bluetoothctl", "devices", "Connected"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+        match = re.search(r"\bDevice\s+([0-9a-fA-F:]{17})\b", res.stdout)
+        if match:
+            return match.group(1).lower()
+    except Exception:
+        pass
+    return None
+
+
+def _device_permissions(device, client_ip=""):
+    perms = device.get("permissions")
+    if isinstance(perms, str) and perms in ("view", "control"):
+        return perms
+    if isinstance(perms, (list, tuple, set)):
+        return "control" if "control" in perms else "view"
+    if security.session_valid(
+        devices, device["id"], security.CONTROL, client_ip or "127.0.0.1"
+    ):
+        return "control"
+    return "view"
+
+
+def _snapshot_active_clients():
+    with ACTIVE_CLIENTS_LOCK:
+        entries = list(ACTIVE_CLIENTS.values())
+    by_id = {}
+    for entry in entries:
+        by_id[entry["id"]] = dict(entry)
+    return list(by_id.values())
+
+
+def _write_json_atomic(path, payload):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except OSError as e:
+        print(f"jfremote: could not write {path}: {e}")
+
+
+def persist_client_metadata(token_id, client_info):
+    """Save per-device metadata and refresh the runtime client state file."""
+    try:
+        existing = {}
+        if CLIENT_METADATA_FILE.exists():
+            existing = json.loads(CLIENT_METADATA_FILE.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict):
+            existing = {}
+        existing[str(token_id)] = {
+            "name": client_info.get("name"),
+            "model": client_info.get("model"),
+            "transport": client_info.get("transport"),
+            "client_ip": client_info.get("client_ip"),
+            "mac": client_info.get("mac"),
+            "last_seen": client_info.get("last_seen"),
+        }
+        _write_json_atomic(CLIENT_METADATA_FILE, existing)
+    except Exception as e:
+        print(f"jfremote: failed persisting client metadata: {e}")
+    _write_json_atomic(JFREMOTE_CLIENTS_FILE, {"clients": _snapshot_active_clients()})
+
+
+def _push_clients_sync(clients):
+    _write_json_atomic(JFREMOTE_CLIENTS_FILE, {"clients": clients})
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+    candidates = []
+    env_sock = os.environ.get("JFSHELL_SOCKET")
+    if env_sock:
+        candidates.append(Path(env_sock))
+    candidates.extend(
+        [
+            runtime_dir / "jfshell.sock",
+            runtime_dir / "jfshell-ipc.sock",
+            runtime_dir / "jfshell" / "ipc.sock",
+            *sorted(runtime_dir.glob("jfshell*.sock")),
+        ]
+    )
+    message = (
+        json.dumps(
+            {
+                "command": "jfremote_client_update",
+                "args": {"clients": clients},
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    seen = set()
+    for sock_path in candidates:
+        if sock_path in seen or not sock_path.is_socket():
+            continue
+        seen.add(sock_path)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.0)
+                sock.connect(str(sock_path))
+                sock.sendall(message)
+            return
+        except OSError:
+            continue
+
+
+async def push_clients_to_jfshell():
+    clients = _snapshot_active_clients()
+    await asyncio.get_running_loop().run_in_executor(None, _push_clients_sync, clients)
+
+
+def clear_active_clients():
+    with ACTIVE_CLIENTS_LOCK:
+        ACTIVE_CLIENTS.clear()
+    _write_json_atomic(JFREMOTE_CLIENTS_FILE, {"clients": []})
+
+
 @app.websocket("/ws")
 async def handle_client():
     # what this phone asked of the monitors is held until this socket closes
     g.scale_session = uuid.uuid4().hex
+    sid = server_control.register_session(g.device, "control", websocket.remote_addr)
     try:
-        await websocket_session()
+        await websocket_session(sid)
     finally:
+        with ACTIVE_CLIENTS_LOCK:
+            ACTIVE_CLIENTS.pop(sid, None)
+        asyncio.create_task(push_clients_to_jfshell())
+        server_control.unregister_session(sid)
         scales.release(g.scale_session)
         layers.release(g.scale_session)
         try:
@@ -2222,10 +2687,12 @@ async def handle_client():
                 print(f"drag: could not let go: {e}")
 
 
-jff_ping_tasks = set()  # running `jff_ping` answers (a task nobody holds can be collected)
+jff_ping_tasks = (
+    set()
+)  # running `jff_ping` answers (a task nobody holds can be collected)
 
 
-async def websocket_session():
+async def websocket_session(session_id):
     client_ip = websocket.remote_addr
 
     # close the connection if the ip isn't whitin the allowed range
@@ -2234,6 +2701,35 @@ async def websocket_session():
         return
 
     device = g.device
+    token_id = device["id"]
+    token_name = device.get("name") or "Phone"
+    token_permissions = _device_permissions(device, client_ip)
+
+    def _register_initial_client():
+        peer_ip = client_ip or ""
+        is_bt = (BLUETOOTH and bluetooth.in_bluetooth_range(peer_ip)) or peer_ip in (
+            "127.0.0.1",
+            "::1",
+        )
+        transport = "bluetooth" if is_bt else "network"
+        mac = resolve_arp_mac(peer_ip) if transport == "network" else bt_peer_mac()
+        entry = {
+            "id": token_id,
+            "name": token_name,
+            "permissions": token_permissions,
+            "connected": True,
+            "mode": "touchpad",
+            "transport": transport,
+            "client_ip": peer_ip,
+            "mac": mac,
+            "model": token_name,
+            "last_seen": time.time(),
+        }
+        with ACTIVE_CLIENTS_LOCK:
+            ACTIVE_CLIENTS[session_id] = entry
+
+    await asyncio.get_running_loop().run_in_executor(None, _register_initial_client)
+    asyncio.create_task(push_clients_to_jfshell())
 
     while True:
         try:
@@ -2272,6 +2768,51 @@ async def websocket_session():
 
                 if command is None:
                     await websocket.send(json.dumps({"error": "Command not specified"}))
+                    continue
+
+                if command == "client_info":
+                    if isinstance(args, dict):
+                        info = args
+                    elif isinstance(args, list) and args and isinstance(args[0], dict):
+                        info = args[0]
+                    else:
+                        info = {}
+
+                    def _update_client_info():
+                        peer_ip = client_ip or ""
+                        is_bt = (
+                            BLUETOOTH and bluetooth.in_bluetooth_range(peer_ip)
+                        ) or peer_ip in ("127.0.0.1", "::1")
+                        transport = info.get("transport") or (
+                            "bluetooth" if is_bt else "network"
+                        )
+                        resolved_ip = info.get("client_ip") or peer_ip
+                        mac = info.get("mac") or (
+                            resolve_arp_mac(peer_ip)
+                            if transport == "network"
+                            else bt_peer_mac()
+                        )
+                        record = {
+                            "id": token_id,
+                            "name": token_name,
+                            "permissions": token_permissions,
+                            "connected": True,
+                            "mode": info.get("mode", "touchpad"),
+                            "transport": transport,
+                            "client_ip": resolved_ip,
+                            "mac": mac,
+                            "model": info.get("model") or token_name,
+                            "last_seen": time.time(),
+                        }
+                        with ACTIVE_CLIENTS_LOCK:
+                            ACTIVE_CLIENTS[session_id] = record
+                        persist_client_metadata(token_id, record)
+
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, _update_client_info
+                    )
+                    asyncio.create_task(push_clients_to_jfshell())
+                    await websocket.send(json.dumps({"status": "ok"}))
                     continue
 
                 # lag diagnosis: the phone's round trip probe, answered at once (it waits in line behind the moves)
@@ -2530,8 +3071,12 @@ async def websocket_session():
                 if command == "open_steam_game":
                     app_id = str(args[0]) if args else ""
                     # a Steam app id is a number: anything else would be read as an option of steam
-                    if not (app_id.isascii() and app_id.isdigit() and len(app_id) <= 12):
-                        await websocket.send(json.dumps({"error": "Invalid Steam app id"}))
+                    if not (
+                        app_id.isascii() and app_id.isdigit() and len(app_id) <= 12
+                    ):
+                        await websocket.send(
+                            json.dumps({"error": "Invalid Steam app id"})
+                        )
                         continue
                     focused = jff.focused()
                     if focused:
@@ -2734,7 +3279,9 @@ async def websocket_session():
                         set_temporary_cursor_size(args[0])
                     except Exception as e:
                         await websocket.send(
-                            json.dumps({"error": f"Failed to set the cursor size: {str(e)}"})
+                            json.dumps(
+                                {"error": f"Failed to set the cursor size: {str(e)}"}
+                            )
                         )
                     continue
 
@@ -2789,7 +3336,9 @@ async def websocket_session():
                             await mover.settle()
                             jff.click(JFF_CLICKS[button])
                         else:
-                            await mover.settle()  # a held button starts where the pointer was sent
+                            await (
+                                mover.settle()
+                            )  # a held button starts where the pointer was sent
                             keys.click(button, action)
                         await websocket.send(
                             json.dumps(
@@ -2812,7 +3361,9 @@ async def websocket_session():
                 if command == "gamepad_button":
                     if len(args) != 2:
                         await websocket.send(
-                            json.dumps({"error": "Invalid arguments for gamepad_button"})
+                            json.dumps(
+                                {"error": "Invalid arguments for gamepad_button"}
+                            )
                         )
                         continue
                     try:

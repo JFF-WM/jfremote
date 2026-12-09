@@ -95,6 +95,10 @@ class BluetoothService:
         self._port = port
         self._log = log
         self._links = threading.BoundedSemaphore(MAX_LINKS)
+        self._active_lock = threading.Lock()
+        self.active_links = 0
+        self.max_links = MAX_LINKS
+        self.registered = False
 
     def start(self):
         """Register in the background; BlueZ being absent is logged, not fatal."""
@@ -140,6 +144,7 @@ class BluetoothService:
         except GLib.Error as e:
             self._log(f"bluetooth: could not register with BlueZ ({e.message}): is bluetoothd running?")
             return
+        self.registered = True
         self._log(f"bluetooth: waiting for phones (service {SERVICE_UUID})")
         loop.run()
 
@@ -168,6 +173,8 @@ class BluetoothService:
             self._log(f"bluetooth: {device}: too many links, refused")
             os.close(fd)
             return
+        with self._active_lock:
+            self.active_links += 1
         source = (source_ip(device), 0) if self._loopback else None
         try:
             try:
@@ -185,6 +192,8 @@ class BluetoothService:
                 os.close(fd)
             except OSError:
                 pass
+            with self._active_lock:
+                self.active_links = max(0, self.active_links - 1)
             self._links.release()
 
     @staticmethod

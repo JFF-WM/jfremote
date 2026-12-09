@@ -77,11 +77,12 @@ def _deny(status, message):
 
 
 class AdminSite:
-    def __init__(self, store, ini, server_port, port):
+    def __init__(self, store, ini, server_port, port, control=None):
         self.store = store
         self.ini = ini
         self.server_port = server_port
         self.port = port
+        self.control = control
         self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         self.origins = {f"http://{host}" for host in self.hosts}
         self.token = secrets.token_urlsafe(32)  # the login link's, works once
@@ -200,6 +201,8 @@ class AdminSite:
                 device = self.store.revoke(device_id)
             except ValueError as e:
                 return jsonify({"error": str(e)}), 409
+            if self.control is not None:
+                self.control.kick_device(device_id)
             return jsonify({"revoked": public_device(device)})
 
         @app.route("/api/devices/<device_id>/access", methods=["POST"])
@@ -284,6 +287,144 @@ class AdminSite:
         @app.route("/api/log")
         async def log():
             return jsonify({"lines": tail_log(security.state_dir() / "auth.log")})
+
+        @app.route("/api/status")
+        async def status():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            loop = asyncio.get_running_loop()
+            data = await loop.run_in_executor(None, self.control.status)
+            return jsonify(data)
+
+        @app.route("/api/pause", methods=["POST"])
+        async def pause():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            data = await request.get_json(silent=True)
+            paused = bool(data.get("paused")) if isinstance(data, dict) else True
+            return jsonify(await self.control.set_paused(paused))
+
+        @app.route("/api/restore", methods=["POST"])
+        async def restore():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            return jsonify(await self.control.restore_desktop())
+
+        @app.route("/api/sessions/<session_id>/kick", methods=["POST"])
+        async def kick_session(session_id):
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            ok = self.control.kick_session(session_id)
+            if not ok:
+                return jsonify({"error": "session not found"}), 404
+            return jsonify({"kicked": session_id})
+
+        @app.route("/api/sessions/kick-all", methods=["POST"])
+        async def kick_all():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            return jsonify({"kicked": self.control.kick_all()})
+
+        @app.route("/api/devices/<device_id>/kick", methods=["POST"])
+        async def kick_device(device_id):
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            return jsonify({"kicked": self.control.kick_device(device_id)})
+
+        @app.route("/api/devices/<device_id>/rename", methods=["POST"])
+        async def rename(device_id):
+            data = await request.get_json(silent=True)
+            name = data.get("name") if isinstance(data, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                return jsonify({"error": "name is required"}), 400
+            if self.store.get(device_id) is None:
+                return jsonify({"error": "no such device"}), 404
+            try:
+                device = self.store.rename(device_id, name)
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 409
+            return jsonify({"device": public_device(device)})
+
+        @app.route("/api/private-apps", methods=["GET", "POST"])
+        async def private_apps():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            if request.method == "GET":
+                return jsonify({"private_apps": self.control.list_private_apps()})
+            data = await request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({"error": "invalid body"}), 400
+            try:
+                updated = self.control.update_private_apps(
+                    data.get("action"), data.get("pattern")
+                )
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 400
+            return jsonify({"private_apps": updated})
+
+        @app.route("/api/lockouts/clear", methods=["POST"])
+        async def clear_lockouts():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            data = await request.get_json(silent=True)
+            ip = data.get("ip") if isinstance(data, dict) else None
+            return jsonify({"cleared": self.control.unlock_ip(ip)})
+
+        @app.route("/api/settings/cursor-size", methods=["POST"])
+        async def set_cursor_size_api():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            data = await request.get_json(silent=True)
+            size = data.get("size") if isinstance(data, dict) else None
+            try:
+                applied = self.control.set_cursor_size_value(size)
+            except (TypeError, ValueError) as e:
+                return jsonify({"error": str(e)}), 400
+            return jsonify({"cursor_size": applied})
+
+        @app.route("/api/monitors")
+        async def admin_monitors():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            loop = asyncio.get_running_loop()
+            try:
+                monitors = await loop.run_in_executor(None, self.control.list_monitors)
+            except Exception as e:
+                return jsonify({"error": str(e)}), 502
+            return jsonify({"monitors": monitors})
+
+        @app.route("/api/monitors/<name>/<op>", methods=["POST"])
+        async def admin_monitor_switch(name, op):
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            loop = asyncio.get_running_loop()
+            try:
+                res = await loop.run_in_executor(
+                    None, self.control.switch_monitor, name, op
+                )
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 400
+            except Exception as e:
+                return jsonify({"error": str(e)}), 409
+            return jsonify(res)
+
+        @app.route("/api/scripts")
+        async def admin_scripts():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            return jsonify({"scripts": self.control.list_scripts()})
+
+        @app.route("/api/scripts/<filename>/run", methods=["POST"])
+        async def admin_run_script(filename):
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            try:
+                ran = self.control.run_script(filename)
+            except FileNotFoundError as e:
+                return jsonify({"error": str(e)}), 404
+            except Exception as e:
+                return jsonify({"error": str(e)}), 500
+            return jsonify({"executed": ran})
 
         return app
 

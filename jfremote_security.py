@@ -446,6 +446,20 @@ class DeviceStore:
         )
         return device
 
+    def rename(self, reference, new_name):
+        cleaned = clean_name(new_name)
+        device = self.find(reference)
+        with self._file_lock():
+            devices = self._read()
+            if device["id"] in devices:
+                devices[device["id"]]["name"] = cleaned
+                self._write(devices)
+        self.refresh(force=True)
+        log_event(
+            f"renamed device={_printable(device['name'])} -> {_printable(cleaned)} id={device['id']}"
+        )
+        return self.get(device["id"]) or {**device, "name": cleaned}
+
     def touch(self, device_id, ip):
         """Remember that a device was seen now; written to disk every LAST_SEEN_FLUSH seconds."""
         with self._mutex:
@@ -622,6 +636,33 @@ class AttemptLimiter:
     def ok(self, ip):
         with self._mutex:
             self._fails.pop(ip, None)
+
+    def locked_ips(self):
+        """Currently locked-out addresses with remaining seconds."""
+        now = time.monotonic()
+        active = []
+        with self._mutex:
+            for ip, until in list(self._locked.items()):
+                left = until - now
+                if left <= 0:
+                    del self._locked[ip]
+                    self._fails.pop(ip, None)
+                else:
+                    active.append({"ip": ip, "seconds_left": int(left) + 1})
+        active.sort(key=lambda item: item["seconds_left"], reverse=True)
+        return active
+
+    def unlock(self, ip=None):
+        """Clear lockout for one IP, or all IPs when ip is None. Returns how many were cleared."""
+        with self._mutex:
+            if ip is None:
+                count = len(self._locked)
+                self._locked.clear()
+                self._fails.clear()
+                return count
+            removed = 1 if self._locked.pop(ip, None) is not None else 0
+            self._fails.pop(ip, None)
+            return removed
 
 
 class StreamSlots:
