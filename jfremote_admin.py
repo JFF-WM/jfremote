@@ -559,7 +559,7 @@ button.danger:hover { border-color: var(--red); color: var(--red); }
 .out-list { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .out-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
 .hidden { display: none; }
-#qr { width: 220px, height: 220px, border-radius: 8px, background: #ebdbb2, }
+#qr { width: 220px; height: 220px; border-radius: 8px; background: #ebdbb2; }
 #pairbox { margin-top: 14px, gap: 18px, }
 code { display: block; word-break: break-all; font-size: 12px; color: var(--dim); max-width: 460px; }
 pre { margin: 0; max-height: 280px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
@@ -846,7 +846,11 @@ $("show").addEventListener("click", async () => {
     });
     pairExpires = data.expires;
     const qr = $("qr");
-    if (data.qr) { qr.src = data.qr; qr.classList.remove("hidden"); } else { qr.classList.add("hidden"); }
+    if (data.qr) { qr.src = data.qr; qr.classList.remove("hidden"); }
+    else {
+      qr.classList.add("hidden");
+      $("pairerr").textContent = "No QR image: install segno for the Python that runs jfremote (pip install segno). The link below still works.";
+    }
     $("pairlink").textContent = data.uri;
     const info = ["Address " + data.host + ":" + data.port + ", " + data.permissions + " access"];
     if (data.bluetooth) info.push("Bluetooth adapter " + data.bluetooth + ": pair the phone with this PC in the Bluetooth settings first");
