@@ -5,7 +5,7 @@ A second small Quart app that jfremote starts next to the main one. It listens o
 phone can never reach it: not over the network, and not over Bluetooth either (the Bluetooth link
 only forwards to the main port, and its phones come from 127.77.x.x, never from 127.0.0.1).
 
-It shares the server's `DeviceStore`, so it does what `python jfremote.py devices|revoke|access|pair`
+It shares the server's `DeviceStore`, so it does what `python jfremote.py devices|revoke|access|outputs|pair`
 do, and a change shows at once in the running server.
 
 Getting in: `python jfremote.py admin` opens a link with a token. The token works once and is then
@@ -37,8 +37,18 @@ HOST_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,253}$")
 
 def public_device(device):
     """What the page may see of a device: never its token hash."""
-    keys = ("id", "name", "permissions", "created", "last_seen", "last_ip")
-    return {key: device.get(key) for key in keys}
+    keys = (
+        "id",
+        "name",
+        "permissions",
+        "allowed_outputs",
+        "created",
+        "last_seen",
+        "last_ip",
+    )
+    out = {key: device.get(key) for key in keys}
+    out["allowed_outputs"] = list(out.get("allowed_outputs") or [])
+    return out
 
 
 def tail_log(path, lines=LOG_LINES, max_bytes=LOG_TAIL_BYTES):
@@ -66,14 +76,18 @@ def qr_data_uri(text):
         segno.make(text, error="m").save(
             buffer, kind="svg", scale=6, border=2, dark="#1d2021", light="#ebdbb2"
         )
-        return "data:image/svg+xml;base64," + base64.b64encode(buffer.getvalue()).decode()
+        return (
+            "data:image/svg+xml;base64," + base64.b64encode(buffer.getvalue()).decode()
+        )
     except Exception as e:
         print(f"admin: could not draw the QR code: {e}")
         return None
 
 
 def _deny(status, message):
-    return Response(message + "\n", status, {"Content-Type": "text/plain; charset=utf-8"})
+    return Response(
+        message + "\n", status, {"Content-Type": "text/plain; charset=utf-8"}
+    )
 
 
 class AdminSite:
@@ -169,13 +183,17 @@ class AdminSite:
                 self.sessions[sid] = secrets.token_urlsafe(24)
                 security.log_event("admin page opened")
                 response = Response(b"", 303, {"Location": "/"})
-                response.set_cookie(COOKIE, sid, httponly=True, samesite="Strict", path="/")
+                response.set_cookie(
+                    COOKIE, sid, httponly=True, samesite="Strict", path="/"
+                )
                 return response
             sid = self.session()
             if sid is None:
                 return _deny(401, "open the page with: python jfremote.py admin")
             nonce = secrets.token_urlsafe(16)
-            page = PAGE.replace("__NONCE__", nonce).replace("__CSRF__", self.sessions[sid])
+            page = PAGE.replace("__NONCE__", nonce).replace(
+                "__CSRF__", self.sessions[sid]
+            )
             csp = (
                 "default-src 'none'; img-src data:; connect-src 'self'; base-uri 'none'; "
                 f"form-action 'none'; frame-ancestors 'none'; style-src 'nonce-{nonce}'; "
@@ -184,13 +202,19 @@ class AdminSite:
             return Response(
                 page,
                 200,
-                {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp},
+                {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Content-Security-Policy": csp,
+                },
             )
 
         @app.route("/api/devices")
         async def list_devices():
             return jsonify(
-                {"devices": [public_device(d) for d in self.store.all()], "now": time.time()}
+                {
+                    "devices": [public_device(d) for d in self.store.all()],
+                    "now": time.time(),
+                }
             )
 
         @app.route("/api/devices/<device_id>/revoke", methods=["POST"])
@@ -219,13 +243,47 @@ class AdminSite:
                 return jsonify({"error": str(e)}), 409
             return jsonify({"device": public_device(device)})
 
+        @app.route("/api/devices/<device_id>/outputs", methods=["POST"])
+        async def set_device_outputs(device_id):
+            data = await request.get_json(silent=True)
+            outputs = data.get("outputs") if isinstance(data, dict) else None
+            if not isinstance(outputs, list):
+                return jsonify({"error": "outputs must be a list"}), 400
+            if self.store.get(device_id) is None:
+                return jsonify({"error": "no such device"}), 404
+            try:
+                if self.control is not None:
+                    device = await self.control.set_device_outputs(device_id, outputs)
+                else:
+                    device = self.store.set_allowed_outputs(device_id, outputs)
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 400
+            return jsonify({"device": public_device(device)})
+
+        @app.route("/api/outputs")
+        async def list_all_outputs():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            loop = asyncio.get_running_loop()
+            try:
+                outputs = await loop.run_in_executor(
+                    None, self.control.list_all_outputs
+                )
+            except Exception as e:
+                return jsonify({"error": str(e)}), 502
+            return jsonify({"outputs": outputs})
+
         @app.route("/api/pair", methods=["POST"])
         async def open_pairing():
             data = await request.get_json(silent=True)
             data = data if isinstance(data, dict) else {}
-            permissions = security.VIEW if data.get("view_only") is True else security.CONTROL
+            permissions = (
+                security.VIEW if data.get("view_only") is True else security.CONTROL
+            )
             host = data.get("host") or None
-            if host is not None and (not isinstance(host, str) or not HOST_RE.match(host)):
+            if host is not None and (
+                not isinstance(host, str) or not HOST_RE.match(host)
+            ):
                 return jsonify({"error": "that is not an address"}), 400
             loop = asyncio.get_running_loop()
             try:
@@ -279,7 +337,10 @@ class AdminSite:
             pairing, self.pairing = self.pairing, None
             if pairing is not None:
                 pending = self.store.pending_pairing()
-                if pending is not None and pending.get("code_hash") == pairing["code_hash"]:
+                if (
+                    pending is not None
+                    and pending.get("code_hash") == pairing["code_hash"]
+                ):
                     self.store.close_pairing()
                     security.log_event("admin cancelled the pairing")
             return jsonify({"state": "none"})
@@ -437,7 +498,9 @@ async def run(site, stop):
     config = Config()
     config.bind = [f"127.0.0.1:{site.port}"]
     site.write_info()
-    print(f"admin page on http://127.0.0.1:{site.port} (open it with: python jfremote.py admin)")
+    print(
+        f"admin page on http://127.0.0.1:{site.port} (open it with: python jfremote.py admin)"
+    )
     try:
         await serve(site.app, config, shutdown_trigger=stop.wait)
     except Exception as e:
@@ -458,7 +521,7 @@ PAGE = """<!doctype html>
   --aqua:#458588; --red:#cc241d; --green:#98971a; color-scheme: dark; }
 * { box-sizing: border-box; }
 body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.45 system-ui, sans-serif; }
-main { max-width: 920px; margin: 0 auto; padding: 20px 16px 48px; }
+main { max-width: 1020px; margin: 0 auto; padding: 20px 16px 48px; }
 h1 { font-size: 22px; margin: 0 0 4px; }
 h1 small { color: var(--dim); font-weight: 400; }
 h2 { font-size: 15px; letter-spacing: .04em; text-transform: uppercase; color: var(--dim); margin: 28px 0 10px; }
@@ -477,9 +540,11 @@ button:hover { border-color: var(--aqua); }
 button.primary { background: var(--aqua); border-color: var(--aqua); }
 button.danger:hover { border-color: var(--red); color: var(--red); }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.out-list { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.out-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
 .hidden { display: none; }
-#qr { width: 220px; height: 220px; border-radius: 8px; background: #ebdbb2; }
-#pairbox { margin-top: 14px; gap: 18px; }
+#qr { width: 220px, height: 220px, border-radius: 8px, background: #ebdbb2, }
+#pairbox { margin-top: 14px, gap: 18px, }
 code { display: block; word-break: break-all; font-size: 12px; color: var(--dim); max-width: 460px; }
 pre { margin: 0; max-height: 280px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
 .scroll { overflow-x: auto; }
@@ -488,12 +553,12 @@ pre { margin: 0; max-height: 280px; overflow: auto; font-size: 12px; white-space
 <body>
 <main>
   <h1>jfremote <small>admin</small></h1>
-  <div class="dim">Only this PC can open this page. Phones never see it.</div>
+  <div class="dim">Only this PC can open this page. Phones never see it. Phones see no outputs by default until allowed below.</div>
 
   <h2>Devices</h2>
   <section class="scroll">
     <table>
-      <thead><tr><th>Name</th><th>Access</th><th>Last seen</th><th>Last address</th><th>Paired</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Access</th><th>Allowed outputs</th><th>Last seen</th><th>Last address</th><th>Paired</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
     <div id="empty" class="dim hidden">No paired devices yet. Add one below.</div>
@@ -560,19 +625,34 @@ function cell(row, text, className) {
   return td;
 }
 
-async function loadDevices() {
-  let data;
+async function saveOutputs(deviceId, outputs) {
   try {
-    data = await api("/api/devices");
+    await api("/api/devices/" + encodeURIComponent(deviceId) + "/outputs", "POST", { outputs });
+  } catch (e) {
+    $("deverr").textContent = e.message;
+  }
+  loadDevices();
+  loadLog();
+}
+
+async function loadDevices() {
+  let data, outData;
+  try {
+    [data, outData] = await Promise.all([
+      api("/api/devices"),
+      api("/api/outputs").catch(() => ({ outputs: [] })),
+    ]);
   } catch (e) {
     $("deverr").textContent = e.message;
     return;
   }
   $("deverr").textContent = "";
   const rows = $("rows");
-  if (rows.contains(document.activeElement)) return; // do not pull a menu away while it is open
+  if (rows.contains(document.activeElement)) return; // do not pull a menu/input away while active
   rows.replaceChildren();
   $("empty").classList.toggle("hidden", data.devices.length > 0);
+  const availableOutputs = (outData && Array.isArray(outData.outputs)) ? outData.outputs : [];
+
   for (const device of data.devices) {
     const row = document.createElement("tr");
     cell(row, device.name);
@@ -598,6 +678,55 @@ async function loadDevices() {
     });
     access.appendChild(select);
     row.appendChild(access);
+
+    const outCell = document.createElement("td");
+    const outWrap = document.createElement("div");
+    outWrap.className = "out-list";
+    const allowed = Array.isArray(device.allowed_outputs) ? [...device.allowed_outputs] : [];
+    const candidates = [];
+    for (const o of availableOutputs) {
+      if (o && o.name && !candidates.includes(o.name)) candidates.push(o.name);
+    }
+    for (const saved of allowed) {
+      if (!candidates.includes(saved)) candidates.push(saved);
+    }
+    for (const outName of candidates) {
+      const lbl = document.createElement("label");
+      lbl.className = "out-chip";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = allowed.includes(outName);
+      cb.addEventListener("change", () => {
+        const next = cb.checked
+          ? Array.from(new Set([...allowed, outName]))
+          : allowed.filter((x) => x !== outName);
+        saveOutputs(device.id, next);
+      });
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(outName));
+      outWrap.appendChild(lbl);
+    }
+    if (candidates.length === 0) {
+      const none = document.createElement("span");
+      none.className = "dim";
+      none.textContent = "none";
+      outWrap.appendChild(none);
+    }
+    const addInput = document.createElement("input");
+    addInput.placeholder = "e.g. TRANSIENT*";
+    addInput.size = 12;
+    addInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        const val = addInput.value.trim();
+        if (val) {
+          addInput.blur();
+          saveOutputs(device.id, Array.from(new Set([...allowed, val])));
+        }
+      }
+    });
+    outWrap.appendChild(addInput);
+    outCell.appendChild(outWrap);
+    row.appendChild(outCell);
 
     const age = data.now - device.last_seen;
     cell(row, ago(age), age < 30 ? "live" : "dim");

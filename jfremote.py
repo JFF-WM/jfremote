@@ -1,7 +1,7 @@
 import sys
 
 if __name__ == "__main__" and len(sys.argv) > 1:
-    # `python jfremote.py pair|devices|revoke|access|admin|rotate-cert`: no jff, uinput or GTK needed for these
+    # `python jfremote.py pair|devices|revoke|access|outputs|admin|rotate-cert`: no jff, uinput or GTK needed for these
     from jfremote_security import cli_main
 
     sys.exit(cli_main(sys.argv[1:]))
@@ -202,6 +202,8 @@ def save_private_apps_overrides(action, pattern):
         )
     except OSError as e:
         print(f"private apps: not saved: {e}")
+
+
 # the address the server listens on: an IP or an interface name (empty: every interface)
 BIND_ADDRESS = security.resolve_bind(INI.get("bind_address"))
 CERT_FILE, KEY_FILE, CERT_FINGERPRINT = security.ensure_certificate()
@@ -524,13 +526,21 @@ scroller = WheelScroller()
 WINDOW_RECT_SECONDS = (
     0.5  # how long a window's position is trusted (it can be moved meanwhile)
 )
-window_rects = {}  # window id -> (when, (x, y, width, height))
+window_rects = {}  # (device_id, window_id) -> (when, (x, y, width, height))
 
 
-def _read_window_rect(view_id):
-    """Where a window is in the shared space (blocking: run in a thread), None when it is gone."""
+def window_allowed_for_device(view, device):
+    """True only when `device` is allowed to see the output `view` lives on."""
+    if device is None:
+        return True
+    live_device = devices.get(device["id"]) or device
+    return security.output_allowed(live_device, view.get("output"))
+
+
+def _read_window_rect(view_id, device=None):
+    """Where a window is in the shared space (blocking: run in a thread), None when gone or disallowed."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
-    if view is None:
+    if view is None or not window_allowed_for_device(view, device):
         return None
     try:
         return (
@@ -543,19 +553,20 @@ def _read_window_rect(view_id):
         return None
 
 
-async def window_rect(view_id):
+async def window_rect(view_id, device=None):
     """(x, y, width, height) of a window, looked up again when the last answer is old."""
     now = time.monotonic()
-    cached = window_rects.get(view_id)
+    key = (device["id"] if device else None, view_id)
+    cached = window_rects.get(key)
     if cached is not None and now - cached[0] < WINDOW_RECT_SECONDS:
         return cached[1]
     rect = await asyncio.get_running_loop().run_in_executor(
-        None, _read_window_rect, view_id
+        None, _read_window_rect, view_id, device
     )
     if rect is None:
-        window_rects.pop(view_id, None)
+        window_rects.pop(key, None)
     else:
-        window_rects[view_id] = (now, rect)
+        window_rects[key] = (now, rect)
     return rect
 
 
@@ -1917,6 +1928,35 @@ class ServerControl:
     def list_monitors(self):
         return list_monitors()
 
+    def list_all_outputs(self):
+        """All outputs known to jff (including TRANSIENT* outputs) for per-device permission setup."""
+        found = []
+        for output in jff.outputs():
+            name = output.get("name") or output.get("output")
+            if not name:
+                continue
+            found.append(
+                {
+                    "name": str(name),
+                    "width": output.get("width"),
+                    "height": output.get("height"),
+                    "transient": str(name).startswith("TRANSIENT"),
+                }
+            )
+        return found
+
+    async def set_device_outputs(self, device_id, outputs):
+        device = devices.set_allowed_outputs(device_id, outputs)
+        allowed = list(device.get("allowed_outputs") or [])
+        with ACTIVE_CLIENTS_LOCK:
+            for entry in ACTIVE_CLIENTS.values():
+                if entry.get("id") == device_id:
+                    entry["allowed_outputs"] = list(allowed)
+        for key in [k for k in window_rects if k[0] == device_id]:
+            window_rects.pop(key, None)
+        await push_clients_to_jfshell()
+        return device
+
     def switch_monitor(self, name, op):
         return switch_monitor(name, op)
 
@@ -1996,9 +2036,11 @@ def window_summary(view):
     }
 
 
-def list_windows():
-    """Every window as the app shows it (blocking: run in a thread)."""
-    return [window_summary(v) for v in jff.windows()]
+def list_windows(device=None):
+    """Every window on an output allowed for `device` (blocking: run in a thread)."""
+    return [
+        window_summary(v) for v in jff.windows() if window_allowed_for_device(v, device)
+    ]
 
 
 def take_thumbnail(view_id, max_w, max_h):
@@ -2063,19 +2105,22 @@ def clamp_int(value, low, high, default):
 
 @app.route("/api/windows")
 async def api_windows():
-    """Every window (id, app_id, title, focused, minimized, output, workspace)."""
+    """Every window on outputs allowed for this phone."""
+    device = g.device
     try:
         return jsonify(
-            await asyncio.get_running_loop().run_in_executor(None, list_windows)
+            await asyncio.get_running_loop().run_in_executor(None, list_windows, device)
         )
     except JffError as e:
         return jsonify({"error": str(e)}), 502
 
 
-def _focus_window(view_id):
+def _focus_window(view_id, device=None):
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
     if view is None:
         raise JffError(f"no window with id {view_id}")
+    if not window_allowed_for_device(view, device):
+        raise JffError("window output is not allowed for this device")
     # `focus` switches workspace and leaves the overview, but does not bring a minimized window back
     if view.get("minimized"):
         jff.unminimize(view_id)
@@ -2085,8 +2130,11 @@ def _focus_window(view_id):
 @app.route("/api/windows/<int:view_id>/focus", methods=["POST"])
 async def api_window_focus(view_id):
     """Raise a window and give it the keyboard."""
+    device = g.device
     try:
-        await asyncio.get_running_loop().run_in_executor(None, _focus_window, view_id)
+        await asyncio.get_running_loop().run_in_executor(
+            None, _focus_window, view_id, device
+        )
     except JffError as e:
         return jsonify({"error": str(e)}), 409
     return jsonify({"status": "focused", "id": view_id})
@@ -2156,7 +2204,7 @@ async def windows_stream():
             if started >= next_list:
                 next_list = started + STREAM_LIST_INTERVAL
                 try:
-                    windows = await loop.run_in_executor(None, list_windows)
+                    windows = await loop.run_in_executor(None, list_windows, device)
                 except JffError as e:
                     await websocket.send(json.dumps({"error": str(e)}))
                     windows = None
@@ -2213,11 +2261,26 @@ GAME_CODECS = ("auto", "vaapi", "x264")
 game_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-game")
 
 
-def open_game_stream(view_id, max_w, max_h, fps, bitrate, codec):
-    """Ask jff to encode a window (blocking: run in a thread). Private windows are never streamed."""
+def window_stream_permitted(device_id, view_id):
+    """Verify the device still exists and the window is still on an allowed output."""
+    device = devices.get(device_id)
+    if device is None:
+        return False
+    view = next((v for v in jff.windows() if v["id"] == view_id), None)
+    if view is None:
+        return False
+    if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
+        return False
+    return security.output_allowed(device, view.get("output"))
+
+
+def open_game_stream(view_id, max_w, max_h, fps, bitrate, codec, device=None):
+    """Ask jff to encode a window (blocking: run in a thread). Private or disallowed-output windows are never streamed."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
     if view is None:
         raise JffError(f"no window with id {view_id}")
+    if not window_allowed_for_device(view, device):
+        raise JffError("window output is not allowed for this device")
     if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
         raise JffError("this window is private")
     return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
@@ -2278,7 +2341,15 @@ async def game_stream(view_id):
 
     try:
         conn = await loop.run_in_executor(
-            game_pool, open_game_stream, view_id, max_w, max_h, fps, bitrate, codec
+            game_pool,
+            open_game_stream,
+            view_id,
+            max_w,
+            max_h,
+            fps,
+            bitrate,
+            codec,
+            device,
         )
     except JffError as e:
         await websocket.send(json.dumps({"error": str(e)}))
@@ -2315,9 +2386,11 @@ async def game_stream(view_id):
             now = time.monotonic()
             if now >= next_check:
                 next_check = now + 1.0
-                # revoked while playing: stop at once
+                # revoked or output permission removed while playing: stop at once
                 if not security.session_valid(
                     devices, device["id"], security.CONTROL, websocket.remote_addr
+                ) or not await loop.run_in_executor(
+                    None, window_stream_permitted, device["id"], view_id
                 ):
                     await websocket.close(code=1008)
                     return
@@ -2338,11 +2411,13 @@ async def game_stream(view_id):
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
 
 
-def audio_target(view_id):
+def audio_target(view_id, device=None):
     """The window's process and app id for its sound (blocking: run in a thread)."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
     if view is None:
         raise JffError(f"no window with id {view_id}")
+    if not window_allowed_for_device(view, device):
+        raise JffError("window output is not allowed for this device")
     if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
         raise JffError("this window is private")
     window_audio.check_tools()
@@ -2366,7 +2441,7 @@ async def audio_stream(view_id):
     device = g.device
     loop = asyncio.get_running_loop()
     try:
-        pid, app_id = await loop.run_in_executor(None, audio_target, view_id)
+        pid, app_id = await loop.run_in_executor(None, audio_target, view_id, device)
     except (JffError, window_audio.AudioError) as e:
         await websocket.send(json.dumps({"error": str(e)}))
         await websocket.close(code=1011)
@@ -2401,9 +2476,11 @@ async def audio_stream(view_id):
             now = time.monotonic()
             if now >= next_check:
                 next_check = now + 1.0
-                # revoked while listening: stop at once
+                # revoked or output permission removed while listening: stop at once
                 if not security.session_valid(
                     devices, device["id"], security.CONTROL, websocket.remote_addr
+                ) or not await loop.run_in_executor(
+                    None, window_stream_permitted, device["id"], view_id
                 ):
                     await websocket.close(code=1008)
                     return
@@ -2603,6 +2680,7 @@ def persist_client_metadata(token_id, client_info):
             "client_ip": client_info.get("client_ip"),
             "mac": client_info.get("mac"),
             "last_seen": client_info.get("last_seen"),
+            "allowed_outputs": list(client_info.get("allowed_outputs") or []),
         }
         _write_json_atomic(CLIENT_METADATA_FILE, existing)
     except Exception as e:
@@ -2713,6 +2791,7 @@ async def websocket_session(session_id):
         )
         transport = "bluetooth" if is_bt else "network"
         mac = resolve_arp_mac(peer_ip) if transport == "network" else bt_peer_mac()
+        live_dev = devices.get(token_id) or device
         entry = {
             "id": token_id,
             "name": token_name,
@@ -2724,6 +2803,7 @@ async def websocket_session(session_id):
             "mac": mac,
             "model": token_name,
             "last_seen": time.time(),
+            "allowed_outputs": list(live_dev.get("allowed_outputs") or []),
         }
         with ACTIVE_CLIENTS_LOCK:
             ACTIVE_CLIENTS[session_id] = entry
@@ -2792,6 +2872,7 @@ async def websocket_session(session_id):
                             if transport == "network"
                             else bt_peer_mac()
                         )
+                        live_dev = devices.get(token_id) or device
                         record = {
                             "id": token_id,
                             "name": token_name,
@@ -2803,6 +2884,9 @@ async def websocket_session(session_id):
                             "mac": mac,
                             "model": info.get("model") or token_name,
                             "last_seen": time.time(),
+                            "allowed_outputs": list(
+                                live_dev.get("allowed_outputs") or []
+                            ),
                         }
                         with ACTIVE_CLIENTS_LOCK:
                             ACTIVE_CLIENTS[session_id] = record
@@ -2922,10 +3006,12 @@ async def websocket_session(session_id):
                             for v in (view_id, fx, fy)
                         ):
                             raise ValueError("numbers expected")
-                        rect = await window_rect(int(view_id))
+                        rect = await window_rect(int(view_id), device)
                         if rect is None:
                             await websocket.send(
-                                json.dumps({"error": "The window is gone"})
+                                json.dumps(
+                                    {"error": "The window is gone or not allowed"}
+                                )
                             )
                             continue
                         x, y, w, h = rect

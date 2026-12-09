@@ -1,7 +1,7 @@
 """Security for jfremote: a pinned self-signed certificate, paired devices and the limits around them.
 
-Kept apart from jfremote.py (no Quart, no GTK, no jff) so the `pair`, `devices`, `revoke` and
-`access` commands start fast and without touching uinput.
+Kept apart from jfremote.py (no Quart, no GTK, no jff) so the `pair`, `devices`, `revoke`,
+`access` and `outputs` commands start fast and without touching uinput.
 
 State lives in ~/.local/share/jfremote (JFREMOTE_STATE_DIR overrides it), mode 0700:
 
@@ -48,7 +48,9 @@ PAIR_MAX_WRONG_CODES = 3  # wrong codes before the open pairing is closed
 FAIL_LIMIT = 5  # failed attempts from one address ...
 FAIL_WINDOW = 60  # ... within this many seconds lock that address out ...
 LOCKOUT_SECONDS = 300  # ... for this long
-WATCH_NOTICE_INTERVAL = 300  # one "is watching" notification per device per this many seconds
+WATCH_NOTICE_INTERVAL = (
+    300  # one "is watching" notification per device per this many seconds
+)
 RELOAD_INTERVAL = 1.0  # how often devices.json is checked for a change made by the CLI
 LAST_SEEN_FLUSH = 30  # last-seen times are written to disk at most this often
 MAX_STREAMS = 2  # game or audio streams of one kind a device may have open (a reconnect overlaps its predecessor)
@@ -94,6 +96,33 @@ def parse_private_apps(value):
 def is_private(app_id, patterns):
     app_id = (app_id or "").lower()
     return bool(app_id) and any(fnmatch.fnmatchcase(app_id, p) for p in patterns)
+
+
+def normalize_outputs(outputs):
+    """Clean, deduplicated list of output names (supports exact names and wildcards like TRANSIENT*)."""
+    if outputs is None:
+        return []
+    if isinstance(outputs, str):
+        outputs = [outputs]
+    if not isinstance(outputs, (list, tuple, set)):
+        raise ValueError("outputs must be a list of output names")
+    cleaned = []
+    for item in outputs:
+        name = str(item or "").strip()
+        if not name or len(name) > 64 or any(c.isspace() or ord(c) < 32 for c in name):
+            raise ValueError(f"invalid output name: {item!r}")
+        if name not in cleaned:
+            cleaned.append(name)
+    return cleaned
+
+
+def output_allowed(device, output_name):
+    """True only when output_name matches one of the device's manually allowed outputs."""
+    if not device or not output_name:
+        return False
+    allowed = device.get("allowed_outputs") or []
+    target = str(output_name).strip()
+    return any(fnmatch.fnmatchcase(target, pattern) for pattern in allowed)
 
 
 def interface_addresses():
@@ -156,7 +185,10 @@ def _make_certificate(cert_path, key_path):
 
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "jfremote")])
-    names = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    names = [
+        x509.DNSName("localhost"),
+        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+    ]
     host = socket.gethostname()
     if host:
         names.append(x509.DNSName(host))
@@ -258,7 +290,7 @@ _watch_noticed = {}
 
 
 def notify_watching(device):
-    """"<phone> is watching your windows", at most once in a while for each device."""
+    """ "<phone> is watching your windows", at most once in a while for each device."""
     now = time.monotonic()
     last = _watch_noticed.get(device["id"])
     if last is not None and now - last < WATCH_NOTICE_INTERVAL:
@@ -363,25 +395,36 @@ class DeviceStore:
                     self._devices[device_id]["last_seen"] = seen
                     self._devices[device_id]["last_ip"] = ip
 
+    @staticmethod
+    def _normalize_device(device):
+        out = dict(device)
+        out["allowed_outputs"] = list(out.get("allowed_outputs") or [])
+        return out
+
     # reading
 
     def all(self):
         self.refresh()
-        return sorted((dict(d) for d in self._devices.values()), key=lambda d: d["created"])
+        return sorted(
+            (self._normalize_device(d) for d in self._devices.values()),
+            key=lambda d: d["created"],
+        )
 
     def get(self, device_id):
         self.refresh()
         device = self._devices.get(device_id)
-        return dict(device) if device else None
+        return self._normalize_device(device) if device else None
 
     def find_by_token(self, token):
         self.refresh()
         wanted = hash_token(token)
         found = None
-        for device in self._devices.values():  # no early exit: the time does not tell which one matched
+        for device in (
+            self._devices.values()
+        ):  # no early exit: the time does not tell which one matched
             if hmac.compare_digest(wanted, device["token_hash"]):
                 found = device
-        return dict(found) if found else None
+        return self._normalize_device(found) if found else None
 
     def find(self, reference):
         """A device by id, id prefix or exact name; ValueError when none or several match."""
@@ -399,7 +442,7 @@ class DeviceStore:
                 f"{reference!r} matches {len(matches)} devices, use the id: "
                 + ", ".join(d["id"] for d in matches)
             )
-        return dict(matches[0])
+        return self._normalize_device(matches[0])
 
     # changing
 
@@ -414,6 +457,7 @@ class DeviceStore:
             "name": clean_name(name),
             "token_hash": hash_token(token),
             "permissions": permissions,
+            "allowed_outputs": [],
             "created": now,
             "last_seen": now,
             "last_ip": ip or "",
@@ -444,7 +488,22 @@ class DeviceStore:
         log_event(
             f"access device={_printable(device['name'])} id={device['id']} now={permissions}"
         )
-        return device
+        return self.get(device["id"]) or {**device, "permissions": permissions}
+
+    def set_allowed_outputs(self, reference, outputs):
+        cleaned = normalize_outputs(outputs)
+        device = self.find(reference)
+        with self._file_lock():
+            devices = self._read()
+            if device["id"] in devices:
+                devices[device["id"]]["allowed_outputs"] = cleaned
+                self._write(devices)
+        self.refresh(force=True)
+        log_event(
+            f"outputs device={_printable(device['name'])} id={device['id']} "
+            f"allowed={','.join(cleaned) or 'none'}"
+        )
+        return self.get(device["id"]) or {**device, "allowed_outputs": cleaned}
 
     def rename(self, reference, new_name):
         cleaned = clean_name(new_name)
@@ -562,7 +621,7 @@ class DeviceStore:
             device, token = self._new_device(devices, name, pending["permissions"], ip)
             self._write(devices)
         self.refresh(force=True)
-        return dict(device), token
+        return self._normalize_device(device), token
 
 
 # --- who may do what ----------------------------------------------------------------------------
@@ -744,7 +803,10 @@ def handle_pair(store, limiter, ip, payload):
     ip = ip or "?"
     left = limiter.locked_for(ip)
     if left:
-        return 429, {"error": "too many failed attempts, try again later", "retry_after": left}
+        return 429, {
+            "error": "too many failed attempts, try again later",
+            "retry_after": left,
+        }
 
     code = payload.get("code") if isinstance(payload, dict) else None
     name = payload.get("name") if isinstance(payload, dict) else None
@@ -789,7 +851,11 @@ def safe_filename(name):
     if not isinstance(name, str):
         return None
     name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    if not name or name in (".", "..") or any(ord(c) < 32 or ord(c) == 127 for c in name):
+    if (
+        not name
+        or name in (".", "..")
+        or any(ord(c) < 32 or ord(c) == 127 for c in name)
+    ):
         return None
     if len(name.encode()) > 255:
         return None
@@ -831,7 +897,7 @@ def clean_url(url):
     return url
 
 
-# --- the command line: pair, devices, revoke, access ---------------------------------------------
+# --- the command line: pair, devices, revoke, access, outputs ------------------------------------
 
 
 def _when(timestamp):
@@ -897,7 +963,14 @@ def open_pairing(store, ini, permissions, host=None, port=None):
     _, _, fp = ensure_certificate()
     code, expires = store.start_pairing(permissions)
     uri = "jfremote://pair?" + urllib.parse.urlencode(
-        {"v": 1, "host": host, "port": port, "fp": fp, "code": code, **({"bt": bt} if bt else {})}
+        {
+            "v": 1,
+            "host": host,
+            "port": port,
+            "fp": fp,
+            "code": code,
+            **({"bt": bt} if bt else {}),
+        }
     )
     return {
         "uri": uri,
@@ -925,15 +998,23 @@ def cmd_pair(args, ini, store):
     before = {d["id"] for d in store.all()}
 
     if info["bt_missing"]:
-        print("Warning: bluetooth is on in the ini, but no Bluetooth adapter was found (bluetoothctl show)")
-    print(f"Pairing a phone with {permissions} access. Scan this in the jfconnect app (Settings):\n")
+        print(
+            "Warning: bluetooth is on in the ini, but no Bluetooth adapter was found (bluetoothctl show)"
+        )
+    print(
+        f"Pairing a phone with {permissions} access. Scan this in the jfconnect app (Settings):\n"
+    )
     _print_qr(uri)
     print(f"\nOr paste this link in the app:\n{uri}\n")
     print(f"Address {host}:{port}, certificate {fp[:16]}…")
     if bt:
-        print(f"Bluetooth adapter {bt}: the phone must be paired with this PC in the Bluetooth settings first")
+        print(
+            f"Bluetooth adapter {bt}: the phone must be paired with this PC in the Bluetooth settings first"
+        )
     if others:
-        print(f"This PC is also at {', '.join(others)} (use --host to put another in the QR)")
+        print(
+            f"This PC is also at {', '.join(others)} (use --host to put another in the QR)"
+        )
     try:
         probe = socket.create_connection((host, port), timeout=0.5)
         probe.close()
@@ -949,9 +1030,16 @@ def cmd_pair(args, ini, store):
                 store.refresh(force=True)
                 new = [d for d in store.all() if d["id"] not in before]
                 if new:
-                    print(f"\nPaired: {new[0]['name']} (id {new[0]['id']}, {new[0]['permissions']})")
+                    print(
+                        f"\nPaired: {new[0]['name']} (id {new[0]['id']}, {new[0]['permissions']})"
+                    )
+                    print(
+                        "Allowed outputs: none (allow outputs via plugin Security tab, admin page, or `outputs` command)."
+                    )
                     return 0
-                print("\nPairing was closed (too many wrong codes, or another `pair` replaced it).")
+                print(
+                    "\nPairing was closed (too many wrong codes, or another `pair` replaced it)."
+                )
                 return 1
         store.close_pairing()
         print("\nThe code expired. Run `pair` again.")
@@ -967,10 +1055,19 @@ def cmd_devices(args, ini, store):
     if not devices:
         print("No paired devices. Pair one with: python jfremote.py pair")
         return 0
-    rows = [("ID", "NAME", "ACCESS", "PAIRED", "LAST SEEN", "LAST IP")]
+    rows = [("ID", "NAME", "ACCESS", "OUTPUTS", "PAIRED", "LAST SEEN", "LAST IP")]
     for d in devices:
+        allowed = ", ".join(d.get("allowed_outputs") or []) or "none"
         rows.append(
-            (d["id"], d["name"], d["permissions"], _when(d["created"]), _when(d["last_seen"]), d["last_ip"] or "-")
+            (
+                d["id"],
+                d["name"],
+                d["permissions"],
+                allowed,
+                _when(d["created"]),
+                _when(d["last_seen"]),
+                d["last_ip"] or "-",
+            )
         )
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for row in rows:
@@ -985,7 +1082,9 @@ def cmd_revoke(args, ini, store):
     except ValueError as e:
         print(e)
         return 1
-    print(f"Revoked {device['name']} (id {device['id']}). It is turned away at its next request.")
+    print(
+        f"Revoked {device['name']} (id {device['id']}). It is turned away at its next request."
+    )
     return 0
 
 
@@ -996,6 +1095,18 @@ def cmd_access(args, ini, store):
         print(e)
         return 1
     print(f"{device['name']} (id {device['id']}) now has {args.level} access.")
+    return 0
+
+
+def cmd_outputs(args, ini, store):
+    try:
+        device = store.set_allowed_outputs(args.device, args.outputs)
+    except ValueError as e:
+        print(e)
+        return 1
+    allowed = device.get("allowed_outputs") or []
+    label = ", ".join(allowed) if allowed else "none (all outputs blocked)"
+    print(f"{device['name']} (id {device['id']}) allowed outputs: {label}")
     return 0
 
 
@@ -1013,7 +1124,9 @@ def cmd_admin(args, ini, store):
         except PermissionError:
             pass  # it runs, as another user
     except (OSError, ValueError, KeyError, TypeError):
-        print("The admin page is not running: start jfremote first (admin_port = 0 in the ini turns it off).")
+        print(
+            "The admin page is not running: start jfremote first (admin_port = 0 in the ini turns it off)."
+        )
         return 1
     print(f"Admin page: {url}")
     print("The link works once, run this command again for a new one.")
@@ -1032,7 +1145,9 @@ def cmd_rotate_cert(args, ini, store):
             "certificate, so none could connect to the new one, and the tokens that went through\n"
             "a leaked key must not stay valid."
         )
-        print(f"{len(devices)} device(s) would be revoked. Run it again with --yes to do it.")
+        print(
+            f"{len(devices)} device(s) would be revoked. Run it again with --yes to do it."
+        )
         return 1
     for device in devices:
         store.revoke(device["id"])
@@ -1042,7 +1157,9 @@ def cmd_rotate_cert(args, ini, store):
     _, _, fp = ensure_certificate()
     log_event("rotated the server certificate")
     print(f"New certificate, fingerprint {fp}")
-    print("Restart jfremote (a running server keeps the old certificate), then pair the phones again.")
+    print(
+        "Restart jfremote (a running server keeps the old certificate), then pair the phones again."
+    )
     return 0
 
 
@@ -1053,10 +1170,18 @@ def cli_main(argv, ini_paths=None):
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    pair = sub.add_parser("pair", help="show a QR code that pairs one phone (valid for 2 minutes)")
-    pair.add_argument("--view-only", action="store_true", help="the phone may only see the windows")
-    pair.add_argument("--host", help="the address to put in the QR (default: this PC's address)")
-    pair.add_argument("--port", type=int, help=f"the server's port (default {DEFAULT_PORT})")
+    pair = sub.add_parser(
+        "pair", help="show a QR code that pairs one phone (valid for 2 minutes)"
+    )
+    pair.add_argument(
+        "--view-only", action="store_true", help="the phone may only see the windows"
+    )
+    pair.add_argument(
+        "--host", help="the address to put in the QR (default: this PC's address)"
+    )
+    pair.add_argument(
+        "--port", type=int, help=f"the server's port (default {DEFAULT_PORT})"
+    )
     pair.set_defaults(run=cmd_pair)
 
     devices = sub.add_parser("devices", help="list the paired phones")
@@ -1068,20 +1193,42 @@ def cli_main(argv, ini_paths=None):
 
     access = sub.add_parser("access", help="change what a paired phone may do")
     access.add_argument("device", help="its id or name")
-    access.add_argument("level", choices=PERMISSIONS, help="view: windows only, control: everything")
+    access.add_argument(
+        "level", choices=PERMISSIONS, help="view: windows only, control: everything"
+    )
     access.set_defaults(run=cmd_access)
 
-    rotate = sub.add_parser("rotate-cert", help="make a new server certificate and revoke every phone")
-    rotate.add_argument("--yes", action="store_true", help="do it (without it only says what would happen)")
+    outputs_cmd = sub.add_parser(
+        "outputs", help="set which outputs a paired phone may see (empty blocks all)"
+    )
+    outputs_cmd.add_argument("device", help="its id or name")
+    outputs_cmd.add_argument(
+        "outputs",
+        nargs="*",
+        help="output names (e.g. TRANSIENT-1 DP-1); omit to block all",
+    )
+    outputs_cmd.set_defaults(run=cmd_outputs)
+
+    rotate = sub.add_parser(
+        "rotate-cert", help="make a new server certificate and revoke every phone"
+    )
+    rotate.add_argument(
+        "--yes",
+        action="store_true",
+        help="do it (without it only says what would happen)",
+    )
     rotate.set_defaults(run=cmd_rotate_cert)
 
-    admin = sub.add_parser("admin", help="open the admin page of the running server in the browser")
+    admin = sub.add_parser(
+        "admin", help="open the admin page of the running server in the browser"
+    )
     admin.add_argument("--no-open", action="store_true", help="only print the link")
     admin.set_defaults(run=cmd_admin)
 
     args = parser.parse_args(argv)
     ini = load_ini(
-        ini_paths or [os.path.expanduser("~/.config/jfremote.ini"), "config/jfremote.ini"]
+        ini_paths
+        or [os.path.expanduser("~/.config/jfremote.ini"), "config/jfremote.ini"]
     )
     return args.run(args, ini, DeviceStore())
 
