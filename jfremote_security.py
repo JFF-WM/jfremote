@@ -741,7 +741,11 @@ def script_path(directory, name):
 
 
 def clean_url(url):
-    """The url as it may go into a command line for jff: a string with no control characters."""
+    """The url as it may go into a command line for jff: an http or https link with no control characters.
+
+    A link without a scheme gets https://. Other schemes (file:, steam:, ...) are refused: a
+    phone has no business starting them on the PC.
+    """
     if (
         not isinstance(url, str)
         or not url.strip()
@@ -749,7 +753,13 @@ def clean_url(url):
         or any(ord(c) < 32 or ord(c) == 127 for c in url)
     ):
         raise ValueError("invalid URL")
-    return url.strip()
+    url = url.strip()
+    if "://" not in url:
+        url = "https://" + url
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        raise ValueError("only http and https links are accepted")
+    return url
 
 
 # --- the command line: pair, devices, revoke, access ---------------------------------------------

@@ -1137,6 +1137,9 @@ async def app_icon(icon_name):
         return Response(status=404)
 
 
+DESKTOP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,200}$")
+
+
 @app.route("/launch_app", methods=["POST"])
 async def launch_app():
     try:
@@ -1149,6 +1152,10 @@ async def launch_app():
         # Remove .desktop extension if present
         if command.endswith(".desktop"):
             command = command[:-8]  # Remove '.desktop' suffix
+
+        # a desktop file id, never something gtk-launch would read as an option
+        if not isinstance(command, str) or not DESKTOP_ID.match(command):
+            return jsonify({"error": "Invalid application id"}), 400
 
         try:
             # First try gtk-launch
@@ -1717,7 +1724,8 @@ def take_thumbnail(view_id, max_w, max_h):
     Returns (png_digest, bytes) so a caller can tell a picture from the one before without
     converting it. Blocking: run in a thread.
     """
-    path = jff.window_thumbnail(view_id, max_w, max_h)
+    # with private_apps set a picture of the whole container would show its private members
+    path = jff.window_thumbnail(view_id, max_w, max_h, whole_container_ok=not PRIVATE_APPS)
     try:
         png = Path(path).read_bytes()
     finally:
@@ -2489,20 +2497,23 @@ async def websocket_session():
                     continue
 
                 if command == "open_steam_game":
+                    app_id = str(args[0]) if args else ""
+                    # a Steam app id is a number: anything else would be read as an option of steam
+                    if not (app_id.isascii() and app_id.isdigit() and len(app_id) <= 12):
+                        await websocket.send(json.dumps({"error": "Invalid Steam app id"}))
+                        continue
                     focused = jff.focused()
                     if focused:
                         jff.close(focused["id"])
-                    app_id = args[0] if args else None
-                    if app_id:
-                        launch_steam_game_hidden(app_id)
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "status": "success",
-                                    "message": f"Launching Steam game {app_id}",
-                                }
-                            )
+                    launch_steam_game_hidden(app_id)
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "status": "success",
+                                "message": f"Launching Steam game {app_id}",
+                            }
                         )
+                    )
                     continue
 
                 # Handle the upload_file command

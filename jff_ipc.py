@@ -292,12 +292,13 @@ class Jff:
     def unminimize(self, view_id):
         self.request(f"unminimize {int(view_id)}")
 
-    def window_thumbnail(self, view_id, max_w, max_h):
+    def window_thumbnail(self, view_id, max_w, max_h, whole_container_ok=True):
         """A picture of a window that fits max_w x max_h (never enlarged): the path of the PNG jff wrote.
 
         `own` asks for the window alone: without it a window in a container is pictured as the
         whole container, so three windows of one tabbed container all showed the tab in front.
-        A jff without `own` is asked the old way (and remembered to be old).
+        A jff without `own` is asked the old way (and remembered to be old), unless
+        `whole_container_ok` is false: that jff would show every member of the container.
         """
         line = f"window-thumbnail {int(view_id)} {int(max_w)} {int(max_h)}"
         if self._thumb_own is not False:
@@ -310,6 +311,8 @@ class Jff:
                 if self._thumb_own or not old_jff:
                     raise
                 self._thumb_own = False
+        if not whole_container_ok:
+            raise JffError("this jff cannot picture a window alone (update it), and private_apps is set")
         return self.request(line)["path"]
 
     def toggle_overview(self):
