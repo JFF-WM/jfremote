@@ -44,6 +44,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 
+import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_security as security
 from jff_ipc import Jff, JffError, WindowStreamConn
@@ -1934,6 +1935,80 @@ async def game_stream(view_id):
     finally:
         listener.cancel()
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
+
+
+def audio_target(view_id):
+    """The window's process and app id for its sound (blocking: run in a thread)."""
+    view = next((v for v in jff.windows() if v["id"] == view_id), None)
+    if view is None:
+        raise JffError(f"no window with id {view_id}")
+    if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
+        raise JffError("this window is private")
+    window_audio.check_tools()
+    return int(view.get("pid") or 0), view.get("app_id") or ""
+
+
+@app.websocket("/ws/audio/<int:view_id>")
+async def audio_stream(view_id):
+    """The sound of a window for Gaming Mode, for as long as the app keeps this open.
+
+    Server -> app: first a text message `{"audio": {rate, channels, format}}` (or `{"error": ...}`
+    and a close), then binary messages of raw PCM, 16 bit little endian, interleaved, a few
+    milliseconds each. Nothing is sent while the window is silent. It needs the control
+    permission, like `/ws/game`, and private windows are never captured.
+    """
+    if not ip_in_allowed_range(websocket.remote_addr):
+        await websocket.close(code=1000)
+        return
+
+    device = g.device
+    loop = asyncio.get_running_loop()
+    try:
+        pid, app_id = await loop.run_in_executor(None, audio_target, view_id)
+    except (JffError, window_audio.AudioError) as e:
+        await websocket.send(json.dumps({"error": str(e)}))
+        await websocket.close(code=1011)
+        return
+
+    @copy_current_websocket_context
+    async def listen():
+        # nothing is asked of the app, but a closed socket only shows up while somebody receives
+        while True:
+            await websocket.receive()
+
+    listener = asyncio.ensure_future(listen())
+    audio = window_audio.WindowAudio(pid, app_id)
+    try:
+        await websocket.send(
+            json.dumps(
+                {
+                    "audio": {
+                        "rate": window_audio.RATE,
+                        "channels": window_audio.CHANNELS,
+                        "format": "s16le",
+                    }
+                }
+            )
+        )
+        audio.start()
+        next_check = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 1.0
+                # revoked while listening: stop at once
+                if not security.session_valid(
+                    devices, device["id"], security.CONTROL, websocket.remote_addr
+                ):
+                    await websocket.close(code=1008)
+                    return
+            chunk = audio.take()
+            if chunk:
+                await websocket.send(chunk)
+            await asyncio.sleep(window_audio.TICK)
+    finally:
+        listener.cancel()
+        audio.close()  # stops the recordings (parec) of this window
 
 
 # --- dragging windows: hold a modifier and the left button while the pointer moves --------------
