@@ -2850,6 +2850,19 @@ async def websocket_session(session_id):
                     await websocket.send(json.dumps({"error": "Command not specified"}))
                     continue
 
+                # the menu's commands need the menu permission, read from the stored device so
+                # that turning it off applies to a phone that is connected right now
+                if command in security.MENU_COMMANDS and not security.menu_allowed(
+                    devices.get(token_id) or device
+                ):
+                    security.log_event(
+                        f"refused device={token_name!r} ws command {command!r}: menu access is off"
+                    )
+                    await websocket.send(
+                        json.dumps({"error": "menu access is off for this device"})
+                    )
+                    continue
+
                 if command == "client_info":
                     if isinstance(args, dict):
                         info = args

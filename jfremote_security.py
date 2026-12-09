@@ -43,6 +43,18 @@ VIEW = "view"  # the window list and thumbnails
 CONTROL = "control"  # pointer, keys, scripts, uploads, everything else (includes view)
 PERMISSIONS = (VIEW, CONTROL)
 
+# The menu is the app's Menu screen: the applications and Steam lists, the commands (scripts),
+# monitors and the cards of menu.json, with the links they open. It is off for every phone until
+# someone allows it (admin page, jfshell panel or `jfremote.py menu`), on top of view/control.
+MENU_ROUTES = ("/api/menu", "/api/apps", "/api/steam", "/scripts", "/launch_app")
+MENU_ROUTE_PREFIXES = ("/api/monitors",)  # also /api/monitors/<name>/<op>
+# websocket commands of /ws. get_clipboard is here because it hands the PC's clipboard (often a
+# password or a token) to the phone and only the Clipboard card of the menu uses it. set_clipboard
+# is not: the viewer, share and voice input send text through it.
+MENU_COMMANDS = frozenset(
+    {"execute_script", "open_steam_game", "open_url", "open_custom_url", "get_clipboard"}
+)
+
 PAIR_SECONDS = 120  # how long a pairing code lives
 PAIR_MAX_WRONG_CODES = 3  # wrong codes before the open pairing is closed
 FAIL_LIMIT = 5  # failed attempts from one address ...
@@ -326,6 +338,19 @@ class PairingSetupError(Exception):
     """A pairing cannot be opened: this PC's address is not known."""
 
 
+def menu_allowed(device):
+    """True only when the device was explicitly given the menu (a missing key means no)."""
+    return bool(device) and device.get("menu") is True
+
+
+def needs_menu(path):
+    """True for the HTTP routes that belong to the menu."""
+    return path in MENU_ROUTES or any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in MENU_ROUTE_PREFIXES
+    )
+
+
 class DeviceStore:
     """devices.json and pairing.json, shared between the server and the command line.
 
@@ -399,6 +424,7 @@ class DeviceStore:
     def _normalize_device(device):
         out = dict(device)
         out["allowed_outputs"] = list(out.get("allowed_outputs") or [])
+        out["menu"] = out.get("menu") is True  # phones paired before the menu existed: off
         return out
 
     # reading
@@ -458,6 +484,7 @@ class DeviceStore:
             "token_hash": hash_token(token),
             "permissions": permissions,
             "allowed_outputs": [],
+            "menu": False,
             "created": now,
             "last_seen": now,
             "last_ip": ip or "",
@@ -504,6 +531,23 @@ class DeviceStore:
             f"allowed={','.join(cleaned) or 'none'}"
         )
         return self.get(device["id"]) or {**device, "allowed_outputs": cleaned}
+
+    def set_menu_access(self, reference, allowed):
+        """Gives a phone the menu or takes it away (see MENU_ROUTES and MENU_COMMANDS)."""
+        if not isinstance(allowed, bool):
+            raise ValueError("menu access must be true or false")
+        device = self.find(reference)
+        with self._file_lock():
+            devices = self._read()
+            if device["id"] in devices:
+                devices[device["id"]]["menu"] = allowed
+                self._write(devices)
+        self.refresh(force=True)
+        log_event(
+            f"menu device={_printable(device['name'])} id={device['id']} "
+            f"now={'on' if allowed else 'off'}"
+        )
+        return self.get(device["id"]) or {**device, "menu": allowed}
 
     def rename(self, reference, new_name):
         cleaned = clean_name(new_name)
@@ -785,6 +829,13 @@ def check_request(store, limiter, headers, ip, method, path):
         )
         return None, (403, f"this device is {device['permissions']} only", 0)
 
+    if needs_menu(path) and not menu_allowed(device):
+        log_event(
+            f"refused device={_printable(device['name'])} ip={_printable(ip)} "
+            f"{method} {_printable(path)}: menu access is off"
+        )
+        return None, (403, "menu access is off for this device", 0)
+
     store.touch(device["id"], ip)
     return device, None
 
@@ -1055,7 +1106,9 @@ def cmd_devices(args, ini, store):
     if not devices:
         print("No paired devices. Pair one with: python jfremote.py pair")
         return 0
-    rows = [("ID", "NAME", "ACCESS", "OUTPUTS", "PAIRED", "LAST SEEN", "LAST IP")]
+    rows = [
+        ("ID", "NAME", "ACCESS", "MENU", "OUTPUTS", "PAIRED", "LAST SEEN", "LAST IP")
+    ]
     for d in devices:
         allowed = ", ".join(d.get("allowed_outputs") or []) or "none"
         rows.append(
@@ -1063,6 +1116,7 @@ def cmd_devices(args, ini, store):
                 d["id"],
                 d["name"],
                 d["permissions"],
+                "on" if d.get("menu") else "off",
                 allowed,
                 _when(d["created"]),
                 _when(d["last_seen"]),
@@ -1095,6 +1149,16 @@ def cmd_access(args, ini, store):
         print(e)
         return 1
     print(f"{device['name']} (id {device['id']}) now has {args.level} access.")
+    return 0
+
+
+def cmd_menu(args, ini, store):
+    try:
+        device = store.set_menu_access(args.device, args.state == "on")
+    except ValueError as e:
+        print(e)
+        return 1
+    print(f"{device['name']} (id {device['id']}) menu access is now {args.state}.")
     return 0
 
 
@@ -1197,6 +1261,13 @@ def cli_main(argv, ini_paths=None):
         "level", choices=PERMISSIONS, help="view: windows only, control: everything"
     )
     access.set_defaults(run=cmd_access)
+
+    menu_cmd = sub.add_parser(
+        "menu", help="let a paired phone use the menu (apps, Steam, commands) or not"
+    )
+    menu_cmd.add_argument("device", help="its id or name")
+    menu_cmd.add_argument("state", choices=("on", "off"), help="off is the default")
+    menu_cmd.set_defaults(run=cmd_menu)
 
     outputs_cmd = sub.add_parser(
         "outputs", help="set which outputs a paired phone may see (empty blocks all)"

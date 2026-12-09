@@ -57,6 +57,22 @@ refuses phones outside `local_network_range`.
 | `bluetooth`                       | `true`: phones can also connect over Bluetooth (default off), see Bluetooth below |
 | `admin_port`                      | port of the admin page on 127.0.0.1 (default: the server's port + 1, `0`: no admin page), see Admin page below |
 
+## Menu permission
+
+The app's Menu screen (applications, Steam games, commands, monitors and the cards of `menu.json`, with
+the links they open) is a permission of its own, **off for every phone** until you allow it, on top of
+view/control. A phone needs control access *and* the menu. Phones paired before this existed have it off.
+
+- `python jfremote.py menu <id or name> on|off` (`devices` shows the state in its MENU column).
+- The admin page has a Menu check box per phone, and the jfshell panel plugin a "Menu per Phone" list.
+
+Without it the server answers 403 ("menu access is off for this device") on `/api/menu`, `/api/apps`,
+`/api/steam`, `/scripts`, `/launch_app` and `/api/monitors...`, and refuses the websocket commands
+`execute_script`, `open_steam_game`, `open_url`, `open_custom_url` and `get_clipboard` (reading the PC's
+clipboard is the menu's Clipboard card). A change applies at once, also to a phone that is connected.
+Sending text *to* the PC clipboard (`set_clipboard`) is not part of the menu: the viewer, share and voice
+input use it.
+
 ## Admin page
 
 `python jfremote.py admin` opens a page in your browser to see and manage the paired phones: the list

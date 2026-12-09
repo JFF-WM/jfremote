@@ -42,12 +42,14 @@ def public_device(device):
         "name",
         "permissions",
         "allowed_outputs",
+        "menu",
         "created",
         "last_seen",
         "last_ip",
     )
     out = {key: device.get(key) for key in keys}
     out["allowed_outputs"] = list(out.get("allowed_outputs") or [])
+    out["menu"] = out.get("menu") is True
     return out
 
 
@@ -258,6 +260,20 @@ class AdminSite:
                     device = self.store.set_allowed_outputs(device_id, outputs)
             except ValueError as e:
                 return jsonify({"error": str(e)}), 400
+            return jsonify({"device": public_device(device)})
+
+        @app.route("/api/devices/<device_id>/menu", methods=["POST"])
+        async def set_device_menu(device_id):
+            data = await request.get_json(silent=True)
+            allowed = data.get("allowed") if isinstance(data, dict) else None
+            if not isinstance(allowed, bool):
+                return jsonify({"error": "allowed must be true or false"}), 400
+            if self.store.get(device_id) is None:
+                return jsonify({"error": "no such device"}), 404
+            try:
+                device = self.store.set_menu_access(device_id, allowed)
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 409
             return jsonify({"device": public_device(device)})
 
         @app.route("/api/outputs")
@@ -553,12 +569,12 @@ pre { margin: 0; max-height: 280px; overflow: auto; font-size: 12px; white-space
 <body>
 <main>
   <h1>jfremote <small>admin</small></h1>
-  <div class="dim">Only this PC can open this page. Phones never see it. Phones see no outputs by default until allowed below.</div>
+  <div class="dim">Only this PC can open this page. Phones never see it. Phones see no outputs and have no menu by default until allowed below.</div>
 
   <h2>Devices</h2>
   <section class="scroll">
     <table>
-      <thead><tr><th>Name</th><th>Access</th><th>Allowed outputs</th><th>Last seen</th><th>Last address</th><th>Paired</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Access</th><th>Menu</th><th>Allowed outputs</th><th>Last seen</th><th>Last address</th><th>Paired</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
     <div id="empty" class="dim hidden">No paired devices yet. Add one below.</div>
@@ -678,6 +694,24 @@ async function loadDevices() {
     });
     access.appendChild(select);
     row.appendChild(access);
+
+    const menuCell = document.createElement("td");
+    const menuBox = document.createElement("input");
+    menuBox.type = "checkbox";
+    menuBox.checked = device.menu === true;
+    menuBox.title = "Applications, Steam, commands and monitors in the phone's menu";
+    menuBox.addEventListener("change", async () => {
+      try {
+        await api("/api/devices/" + encodeURIComponent(device.id) + "/menu", "POST", { allowed: menuBox.checked });
+      } catch (e) {
+        $("deverr").textContent = e.message;
+      }
+      menuBox.blur();
+      loadDevices();
+      loadLog();
+    });
+    menuCell.appendChild(menuBox);
+    row.appendChild(menuCell);
 
     const outCell = document.createElement("td");
     const outWrap = document.createElement("div");
