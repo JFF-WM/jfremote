@@ -70,6 +70,14 @@ shows at once in the running server.
 - A pairing opened here replaces one that `pair` has open, and the other way round.
 - The link is kept in `~/.local/share/jfremote/admin.json` while the server runs.
 
+## Certificate
+
+The server's certificate is made on the first run (valid 10 years) and phones pin its fingerprint. If
+`key.pem` may have leaked, `python jfremote.py rotate-cert --yes` makes a new one and revokes every
+paired phone (without `--yes` it only says what would happen). Restart jfremote, then pair the phones again.
+
+A device may have 2 game streams and 2 audio streams open at once; a third is refused.
+
 ## Bluetooth
 
 With `bluetooth = true` in `jfremote.ini` a phone can connect over Bluetooth instead of the network,

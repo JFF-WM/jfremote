@@ -1,7 +1,7 @@
 import sys
 
 if __name__ == "__main__" and len(sys.argv) > 1:
-    # `python jfremote.py pair|devices|revoke|access|admin`: no jff, uinput or GTK needed for these
+    # `python jfremote.py pair|devices|revoke|access|admin|rotate-cert`: no jff, uinput or GTK needed for these
     from jfremote_security import cli_main
 
     sys.exit(cli_main(sys.argv[1:]))
@@ -37,6 +37,7 @@ from quart import (
     request,
     websocket,
 )
+import functools
 import gi
 from pathlib import Path
 
@@ -158,6 +159,7 @@ CERT_FILE, KEY_FILE, CERT_FINGERPRINT = security.ensure_certificate()
 BLUETOOTH = INI.get("bluetooth") is True
 devices = security.DeviceStore()
 attempts = security.AttemptLimiter()
+stream_slots = security.StreamSlots()
 # the admin page listens on 127.0.0.1 only: `admin_port` in the ini, the server's port + 1 by default, 0 turns it off
 ADMIN_PORT = jfremote_port + 1
 try:
@@ -809,6 +811,12 @@ if not local_network_range:
 
 # You can allow more than one range. Use the list format: [local_network_range, "192.168.1.0/24"]
 ALLOWED_IP_RANGES = [local_network_range] if local_network_range else []
+if not ALLOWED_IP_RANGES:
+    print(
+        "Warning: this PC's network could not be found, so no phone is let in"
+        + (" except over Bluetooth" if BLUETOOTH else "")
+        + ": set local_network_range in jfremote.ini"
+    )
 
 # Check if IP is within allowed range
 
@@ -1936,7 +1944,29 @@ def open_game_stream(view_id, max_w, max_h, fps, bitrate, codec):
     return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
 
 
+def limit_streams(kind):
+    """A websocket handler that closes at once when the device has MAX_STREAMS of this kind open."""
+
+    def decorate(handler):
+        @functools.wraps(handler)
+        async def wrapper(*args, **kwargs):
+            device_id = g.device["id"]
+            if not stream_slots.acquire(device_id, kind):
+                await websocket.send(json.dumps({"error": f"too many {kind} streams open from this device"}))
+                await websocket.close(code=1008)
+                return
+            try:
+                return await handler(*args, **kwargs)
+            finally:
+                stream_slots.release(device_id, kind)
+
+        return wrapper
+
+    return decorate
+
+
 @app.websocket("/ws/game/<int:view_id>")
+@limit_streams("game")
 async def game_stream(view_id):
     """A window as H.264 for Gaming Mode, for as long as the app keeps this open.
 
@@ -2033,6 +2063,7 @@ def audio_target(view_id):
 
 
 @app.websocket("/ws/audio/<int:view_id>")
+@limit_streams("audio")
 async def audio_stream(view_id):
     """The sound of a window for Gaming Mode, for as long as the app keeps this open.
 

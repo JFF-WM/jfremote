@@ -51,6 +51,7 @@ LOCKOUT_SECONDS = 300  # ... for this long
 WATCH_NOTICE_INTERVAL = 300  # one "is watching" notification per device per this many seconds
 RELOAD_INTERVAL = 1.0  # how often devices.json is checked for a change made by the CLI
 LAST_SEEN_FLUSH = 30  # last-seen times are written to disk at most this often
+MAX_STREAMS = 2  # game or audio streams of one kind a device may have open (a reconnect overlaps its predecessor)
 
 NAME_MAX = 40
 
@@ -623,6 +624,33 @@ class AttemptLimiter:
             self._fails.pop(ip, None)
 
 
+class StreamSlots:
+    """How many streams of each kind a device has open: a device gets MAX_STREAMS of a kind at a time."""
+
+    def __init__(self, limit=MAX_STREAMS):
+        self._limit = limit
+        self._open = {}  # (device id, kind) -> count
+        self._mutex = threading.Lock()
+
+    def acquire(self, device_id, kind):
+        """Takes a slot: False when the device has all of them in use."""
+        with self._mutex:
+            key = (device_id, kind)
+            if self._open.get(key, 0) >= self._limit:
+                return False
+            self._open[key] = self._open.get(key, 0) + 1
+            return True
+
+    def release(self, device_id, kind):
+        with self._mutex:
+            key = (device_id, kind)
+            left = self._open.get(key, 0) - 1
+            if left > 0:
+                self._open[key] = left
+            else:
+                self._open.pop(key, None)
+
+
 def check_request(store, limiter, headers, ip, method, path):
     """Decides a request or websocket: (device, None) when it may go on, (None, failure) when not.
 
@@ -955,6 +983,28 @@ def cmd_admin(args, ini, store):
     return 0
 
 
+def cmd_rotate_cert(args, ini, store):
+    devices = store.all()
+    if not args.yes:
+        print(
+            "This makes a new server certificate and revokes every paired phone: phones pin the\n"
+            "certificate, so none could connect to the new one, and the tokens that went through\n"
+            "a leaked key must not stay valid."
+        )
+        print(f"{len(devices)} device(s) would be revoked. Run it again with --yes to do it.")
+        return 1
+    for device in devices:
+        store.revoke(device["id"])
+    store.close_pairing()  # a QR on screen carries the old fingerprint
+    for name in ("cert.pem", "key.pem"):
+        (state_dir() / name).unlink(missing_ok=True)
+    _, _, fp = ensure_certificate()
+    log_event("rotated the server certificate")
+    print(f"New certificate, fingerprint {fp}")
+    print("Restart jfremote (a running server keeps the old certificate), then pair the phones again.")
+    return 0
+
+
 def cli_main(argv, ini_paths=None):
     parser = argparse.ArgumentParser(
         prog="jfremote.py",
@@ -979,6 +1029,10 @@ def cli_main(argv, ini_paths=None):
     access.add_argument("device", help="its id or name")
     access.add_argument("level", choices=PERMISSIONS, help="view: windows only, control: everything")
     access.set_defaults(run=cmd_access)
+
+    rotate = sub.add_parser("rotate-cert", help="make a new server certificate and revoke every phone")
+    rotate.add_argument("--yes", action="store_true", help="do it (without it only says what would happen)")
+    rotate.set_defaults(run=cmd_rotate_cert)
 
     admin = sub.add_parser("admin", help="open the admin page of the running server in the browser")
     admin.add_argument("--no-open", action="store_true", help="only print the link")
