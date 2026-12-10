@@ -2148,8 +2148,13 @@ async def windows_stream():
     and jff is left alone. Query: w, h (the box a picture must fit, px), fps (pictures per
     second per window, up to 24).
 
+    With `once=1` each window is drawn a single time (when the app first shows it) and then left
+    alone: the window list is a menu, and a live picture of every window costs jff more than a
+    phone needs (it makes the compositor, and its pointer, stutter). To watch a window, view it or
+    play it: those use the GPU streams.
+
     Server -> app: text `{"windows": [...]}` whenever the list changes, and binary frames
-    `4 bytes window id (big endian) + JPEG` whenever a window looks different.
+    `4 bytes window id (big endian) + JPEG` whenever a window looks different (once: once).
     App -> server: text `{"visible": [ids]}`, the windows on screen; only those are drawn.
 
     One window at a time is asked of jff, and the next round only starts when the last one has
@@ -2166,7 +2171,9 @@ async def windows_stream():
     max_h = clamp_int(websocket.args.get("h"), THUMB_MIN, THUMB_MAX, 300)
     fps = clamp_int(websocket.args.get("fps"), 1, STREAM_FPS_MAX, 6)
     frame_time = 1.0 / fps
+    once = websocket.args.get("once") in ("1", "true")
     loop = asyncio.get_running_loop()
+    done = {}  # once: window id -> tries so far; a window is left alone after a picture, or two failures
 
     visible = None  # None until the app says which ones it shows: then all of them
 
@@ -2212,7 +2219,7 @@ async def windows_stream():
                     sent_list = windows
                     await websocket.send(json.dumps({"windows": windows}))
                     alive = {w["id"] for w in windows}
-                    for table in (digests, due, still):
+                    for table in (digests, due, still, done):
                         for gone in set(table) - alive:
                             del table[gone]
 
@@ -2225,14 +2232,22 @@ async def windows_stream():
                     continue
                 if due.get(view_id, 0.0) > now:
                     continue
+                if once and (view_id in digests or done.get(view_id, 0) >= 2):
+                    continue
                 try:
                     digest, frame = await loop.run_in_executor(
                         None, make_frame, view_id, max_w, max_h, digests.get(view_id)
                     )
                 except (JffError, OSError, KeyError):
+                    done[view_id] = done.get(view_id, 0) + 1
                     due[view_id] = time.monotonic() + STREAM_FAILED_PAUSE
                     continue
                 digests[view_id] = digest
+                if once:
+                    if frame is not None:
+                        await websocket.send(frame)
+                    await asyncio.sleep(0.05)  # let jff breathe between two pictures
+                    continue
                 if frame is None:
                     still[view_id] = still.get(view_id, 0) + 1
                 else:
@@ -2243,7 +2258,9 @@ async def windows_stream():
                     STREAM_IDLE_INTERVAL if idle else frame_time
                 )
 
-            await asyncio.sleep(max(0.01, frame_time - (time.monotonic() - started)))
+            await asyncio.sleep(
+                0.25 if once else max(0.01, frame_time - (time.monotonic() - started))
+            )
     finally:
         server_control.unregister_session(sid)
         lagwatch.windows_streams -= 1
