@@ -29,6 +29,7 @@ Try it without the app:  python jfremote_audio.py <pid> [app_id] [title]
 
 import array
 import asyncio
+import itertools
 import json
 import os
 import shutil
@@ -43,6 +44,9 @@ CHANNELS = 2
 FRAME = 2 * CHANNELS  # bytes in one frame: 16 bit per channel
 TICK = 0.01  # how often what has been recorded is sent on
 POLL = 0.5  # how often the sink inputs are looked at
+# A recording that has delivered nothing for this long is not waited for: the others play on.
+# Longer than the gap between two bursts of parec (one PipeWire quantum, 20 to 45 ms)
+STALE = 0.06
 # What one recording may hold: older sound is dropped, so a link that stalls catches up with the
 # window instead of playing everything late
 MAX_BUFFER = RATE * FRAME // 5  # 200 ms
@@ -148,13 +152,15 @@ async def list_sink_inputs():
 # fake it, unlike `_NET_WM_PID`, which is used only when the server has no X-Resource).
 #
 # This is a very small X11 client over the socket in /tmp/.X11-unix, with a short timeout on every
-# read and write, and no authorization (the satellite starts Xwayland for the user alone; a server
+# read and write, and no authorization (the satellite starts Xwayland for the user alone, a server
 # that wants a cookie refuses, and the window is then found by `app_id` like any other).
 
 X11_DIR = "/tmp/.X11-unix"
 X11_TIMEOUT = 0.25  # seconds a read or write of the X server may take
 X11_POLL = 2.0  # how often an X11 window is looked up again
-LOCAL_CLIENT_PID = 2  # X-Resource ResClientIdSpec mask: the pid from the socket credentials
+LOCAL_CLIENT_PID = (
+    2  # X-Resource ResClientIdSpec mask: the pid from the socket credentials
+)
 ATOM_WM_NAME = 39  # predefined atoms of the core protocol
 ATOM_WM_CLASS = 67
 
@@ -209,7 +215,9 @@ class X11Conn:
             head = self._read(8)
             data = self._read(int.from_bytes(head[6:8], "little") * 4)
             if head[0] != 1:
-                raise X11Error("the X server did not accept the connection (authorization?)")
+                raise X11Error(
+                    "the X server did not accept the connection (authorization?)"
+                )
             # after the fixed part: the vendor string, the pixmap formats, then the first screen,
             # which starts with its root window
             vendor_len = int.from_bytes(data[16:18], "little")
@@ -298,11 +306,15 @@ class X11Conn:
             raw = self.property(window, ATOM_WM_NAME)
         text = raw.decode("utf-8", "replace")
         # control characters become spaces, like jff's own title
-        return "".join(" " if unicodedata.category(c) == "Cc" else c for c in text).strip()
+        return "".join(
+            " " if unicodedata.category(c) == "Cc" else c for c in text
+        ).strip()
 
     def client_pid(self, xres, window):
         """X-Resource `ResQueryClientIds`: the pid of the client that owns `window`."""
-        request = bytes([xres, 4, 4, 0]) + struct.pack("<3I", 1, window, LOCAL_CLIENT_PID)
+        request = bytes([xres, 4, 4, 0]) + struct.pack(
+            "<3I", 1, window, LOCAL_CLIENT_PID
+        )
         head, data = self.call(request)
         at = 0
         for _ in range(_u32(head, 8) or 0):
@@ -333,7 +345,6 @@ class X11Conn:
             except X11BadRequest:
                 continue  # closed while looking
         return found
-
 
     def client_pids(self, xres):
         """X-Resource `ResQueryClients`, then the pid of each: every app connected to the server."""
@@ -393,7 +404,11 @@ def x11_displays(directory=X11_DIR):
         names.append(os.environ["DISPLAY"])
     try:
         for entry in sorted(os.listdir(directory)):
-            if entry[:1] == "X" and entry[1:].isdigit() and f":{entry[1:]}" not in names:
+            if (
+                entry[:1] == "X"
+                and entry[1:].isdigit()
+                and f":{entry[1:]}" not in names
+            ):
                 names.append(f":{entry[1:]}")
     except OSError:
         pass
@@ -468,6 +483,7 @@ class Tap:
         self.proc = None
         self.task = None
         self.dead = False
+        self.last_data = time.monotonic()  # when parec last delivered something
 
     async def start(self):
         self.proc = await asyncio.create_subprocess_exec(
@@ -489,14 +505,20 @@ class Tap:
                 if not data:
                     break  # the program stopped playing, or parec went away
                 self.buf += data
+                self.last_data = time.monotonic()
                 if len(self.buf) > MAX_BUFFER:
-                    del self.buf[: len(self.buf) - MAX_BUFFER]
+                    # whole frames only, or left and right would swap
+                    del self.buf[: (len(self.buf) - MAX_BUFFER) // FRAME * FRAME]
         finally:
             self.dead = True
 
-    def take(self):
-        """Everything recorded so far, whole frames only."""
-        n = len(self.buf) // FRAME * FRAME
+    def frames(self):
+        """How many whole frames are waiting."""
+        return len(self.buf) // FRAME
+
+    def take(self, frames):
+        """The first `frames` frames that were recorded (at most what is there)."""
+        n = min(frames, self.frames()) * FRAME
         if not n:
             return b""
         data = bytes(self.buf[:n])
@@ -519,13 +541,18 @@ def mix(chunks):
     """Adds 16 bit buffers together (a shorter one is padded with silence), clipping the sum."""
     if len(chunks) == 1:
         return chunks[0]
-    total = array.array("i", bytes(max(len(c) for c in chunks) * 2))
+    arrays = []
     for chunk in chunks:
         samples = array.array("h")
         samples.frombytes(chunk)
-        for i, v in enumerate(samples):
-            total[i] += v
-    return array.array("h", (max(-32768, min(32767, v)) for v in total)).tobytes()
+        arrays.append(samples)
+    return array.array(
+        "h",
+        (
+            32767 if v > 32767 else -32768 if v < -32768 else v
+            for v in map(sum, itertools.zip_longest(*arrays, fillvalue=0))
+        ),
+    ).tobytes()
 
 
 class WindowAudio:
@@ -537,7 +564,9 @@ class WindowAudio:
         self.title = title
         self.taps = {}
         self._follower = None
-        self._bridged = False  # an X11 window: window_pid is the bridge's, not the app's
+        self._bridged = (
+            False  # an X11 window: window_pid is the bridge's, not the app's
+        )
         self._x11_pids = []
         self._x11_next = 0.0
 
@@ -575,9 +604,26 @@ class WindowAudio:
             await asyncio.sleep(POLL)
 
     def take(self):
-        """The sound recorded since the last call (empty while nothing plays), mixed."""
-        ready = [c for c in (t.take() for t in self.taps.values()) if c]
-        return mix(ready) if ready else b""
+        """The sound of the window since the last call (empty while nothing plays), mixed.
+
+        The recordings are mixed in lockstep: each one is read by the same number of frames, the
+        most that all of them have. Parec delivers in bursts that do not line up between two
+        recordings, so reading each one "up to what the clock says" lets a recording that has no
+        burst yet fall behind and then come in later, which shifts it against the others by a
+        different amount each time: that is a click in the mix. Waiting for the slowest one keeps
+        them aligned instead (a burst is at most one quantum away). A recording that has been
+        silent for [STALE] is not waited for, and is mixed in again when it delivers.
+        """
+        now = time.monotonic()
+        live = [
+            t for t in self.taps.values() if t.frames() or now - t.last_data < STALE
+        ]
+        if not live:
+            return b""
+        n = min(t.frames() for t in live)
+        if not n:
+            return b""
+        return mix([t.take(n) for t in live])
 
     def close(self):
         if self._follower:
@@ -596,7 +642,11 @@ async def _try(window_pid, app_id, title=""):
     if not window_pid or is_x11_bridge(window_pid):
         pids = x11_pids_of_window(window_pid, app_id, title)
         nested = xwayland_display(window_pid) if window_pid else None
-        what = f"the nested Xwayland on {nested}: all its clients are" if nested else "its app is"
+        what = (
+            f"the nested Xwayland on {nested}: all its clients are"
+            if nested
+            else "its app is"
+        )
         print(
             f"an X11 window (pid {window_pid} is {process_name(window_pid) or 'unknown'}): "
             f"the X server says {what} pid {pids or 'unknown'}"
@@ -628,7 +678,9 @@ async def _try(window_pid, app_id, title=""):
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args:
-        sys.exit("usage: python jfremote_audio.py <window pid> [app_id] [title] [--record]")
+        sys.exit(
+            "usage: python jfremote_audio.py <window pid> [app_id] [title] [--record]"
+        )
     check_tools()
     asyncio.run(
         _try(
