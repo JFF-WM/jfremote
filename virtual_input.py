@@ -79,7 +79,9 @@ class VirtualInput:
                 }
                 self._mouse = self._create(UInput, caps, "jfremote mouse")
             if kind == "gamepad" and self._gamepad is None:
-                stick = AbsInfo(value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0)
+                stick = AbsInfo(
+                    value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0
+                )
                 trigger = AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)
                 hat = AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)
                 caps = {
@@ -141,6 +143,18 @@ class VirtualInput:
             mouse.syn()
         if action in ("release", "full"):
             mouse.write(ecodes.EV_KEY, code, 0)
+            mouse.syn()
+
+    def mouse_move(self, dx, dy):
+        """Relative motion from a real (virtual) mouse: a game that locks the pointer gets it as camera movement."""
+        ecodes = _evdev().ecodes
+        mouse = self._device("mouse")
+        dx, dy = int(dx), int(dy)
+        if dx:
+            mouse.write(ecodes.EV_REL, ecodes.REL_X, dx)
+        if dy:
+            mouse.write(ecodes.EV_REL, ecodes.REL_Y, dy)
+        if dx or dy:
             mouse.syn()
 
     def gamepad_button(self, button, pressed):

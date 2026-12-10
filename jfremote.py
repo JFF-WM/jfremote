@@ -2835,6 +2835,7 @@ async def websocket_session(session_id):
             if (
                 '"move_cursor"' not in message
                 and '"move_cursor_rel"' not in message
+                and '"mouse_rel"' not in message
                 and '"get_cursor_position"' not in message
                 and '"ping"' not in message
                 and '"window_pointer"' not in message
@@ -3049,7 +3050,7 @@ async def websocket_session(session_id):
                 # View mode: hold the left button while the finger is down on the window, for
                 # drawing with a pen or drag and drop. Args are [window id, fx, fy, phase], phase
                 # is "start" (pointer to the point, button down), "move" (pointer follows) or "end"
-                # (button up; fx and fy are not used). No modifier is held: that is `drag_start`.
+                # (button up, fx and fy are not used). No modifier is held: that is `drag_start`.
                 if command == "window_pointer_drag":
                     try:
                         view_id, fx, fy, phase = args
@@ -3072,7 +3073,9 @@ async def websocket_session(session_id):
                         rect = await window_rect(int(view_id), device)
                         if rect is None:
                             if phase == "move":
-                                await stop_drag()  # the window is gone: do not keep the button down
+                                await (
+                                    stop_drag()
+                                )  # the window is gone: do not keep the button down
                             await websocket.send(
                                 json.dumps(
                                     {"error": "The window is gone or not allowed"}
@@ -3084,7 +3087,9 @@ async def websocket_session(session_id):
                         fy = min(1.0, max(0.0, fy))
                         mover.move(x + fx * (w - 1), y + fy * (h - 1))
                         if phase == "start":
-                            await start_drag(PLAIN_DRAG)  # waits for the move, then presses
+                            await start_drag(
+                                PLAIN_DRAG
+                            )  # waits for the move, then presses
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to drag: {str(e)}"})
@@ -3127,6 +3132,29 @@ async def websocket_session(session_id):
                                 {
                                     "error": f"Invalid arguments for move_cursor_rel: {str(e)}"
                                 }
+                            )
+                        )
+                    continue
+
+                # Camera look in Gaming Mode: args are [dx, dy] as relative motion of a virtual mouse
+                # (uinput), which a game that locks the pointer reads as turning. move_cursor_rel
+                # sets the pointer's position through jff instead, and a locked game sees a jump.
+                if command == "mouse_rel":
+                    try:
+                        dx, dy = args
+                        if not all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(v)
+                            and abs(v) <= 2000
+                            for v in (dx, dy)
+                        ):
+                            raise ValueError("numbers expected")
+                        keys.mouse_move(dx, dy)  # no reply on success: ~100 a second
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {"error": f"Invalid arguments for mouse_rel: {str(e)}"}
                             )
                         )
                     continue
