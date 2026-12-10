@@ -2412,7 +2412,7 @@ async def game_stream(view_id):
 
 
 def audio_target(view_id, device=None):
-    """The window's process and app id for its sound (blocking: run in a thread)."""
+    """The window's process, app id and title for its sound (blocking: run in a thread)."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
     if view is None:
         raise JffError(f"no window with id {view_id}")
@@ -2421,7 +2421,7 @@ def audio_target(view_id, device=None):
     if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
         raise JffError("this window is private")
     window_audio.check_tools()
-    return int(view.get("pid") or 0), view.get("app_id") or ""
+    return int(view.get("pid") or 0), view.get("app_id") or "", view.get("title") or ""
 
 
 @app.websocket("/ws/audio/<int:view_id>")
@@ -2441,7 +2441,9 @@ async def audio_stream(view_id):
     device = g.device
     loop = asyncio.get_running_loop()
     try:
-        pid, app_id = await loop.run_in_executor(None, audio_target, view_id, device)
+        pid, app_id, title = await loop.run_in_executor(
+            None, audio_target, view_id, device
+        )
     except (JffError, window_audio.AudioError) as e:
         await websocket.send(json.dumps({"error": str(e)}))
         await websocket.close(code=1011)
@@ -2454,7 +2456,7 @@ async def audio_stream(view_id):
             await websocket.receive()
 
     listener = asyncio.ensure_future(listen())
-    audio = window_audio.WindowAudio(pid, app_id)
+    audio = window_audio.WindowAudio(pid, app_id, title)
     sid = server_control.register_session(
         device, "audio", websocket.remote_addr, detail=f"window #{view_id}"
     )
