@@ -13,7 +13,9 @@ Which sink inputs belong to a window:
   2. an X11 window (from xwayland-satellite or Xwayland) has the pid of that bridge, the one
      Wayland client of all X11 windows, which is never the pid that plays. The X server knows the
      real owner of each window, so the window is looked up there (by its class and title) and the
-     pid of the app behind it is used as in 1. See "X11 windows" below.
+     pid of the app behind it is used as in 1. A window of a nested Xwayland of its own
+     (`jff msg nested-x`) is that whole X server, so every app connected to it is the window's.
+     See "X11 windows" below.
   3. when no sink input matches by process, the ones whose binary, name or icon is the window's
      `app_id`.
 Two windows of one program share a process, so they share the sound as well.
@@ -333,6 +335,57 @@ class X11Conn:
         return found
 
 
+    def client_pids(self, xres):
+        """X-Resource `ResQueryClients`, then the pid of each: every app connected to the server."""
+        head, data = self.call(bytes([xres, 1, 1, 0]))
+        pids = []
+        for i in range(_u32(head, 8) or 0):
+            base = _u32(data, 8 * i)  # (resource base, resource mask) for each client
+            if not base:
+                continue  # the server's own pseudo client
+            try:
+                pid = self.client_pid(xres, base)
+            except X11BadRequest:
+                continue  # left while looking
+            if pid:
+                pids.append(pid)
+        return list(dict.fromkeys(pids))
+
+
+def xwayland_display(pid):
+    """The display (":2") of a rootful Xwayland, from its command line; None for anything else.
+
+    `jff msg nested-x` starts one Xwayland per game with the display as its first argument. The
+    satellite's own Xwayland is not asked: the satellite is a different process and its windows
+    are told apart by class and title.
+    """
+    if process_name(pid) != "xwayland":
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = f.read().decode("utf-8", "replace").split("\0")
+    except OSError:
+        return None
+    return next((a for a in args[1:] if a[:1] == ":" and a[1:].isdigit()), None)
+
+
+def x11_client_pids(display, directory=X11_DIR):
+    """The pids of all the apps connected to the X server `display`; empty when it cannot be asked."""
+    try:
+        conn = X11Conn(display, directory)
+    except X11Error:
+        return []
+    try:
+        xres = conn.query_extension("X-Resource")
+        if xres is None:
+            return []
+        return [p for p in conn.client_pids(xres) if not is_x11_bridge(p)]
+    except X11Error:
+        return []
+    finally:
+        conn.close()
+
+
 def x11_displays(directory=X11_DIR):
     """The X displays to ask: $DISPLAY first, then every socket there is (":0", ":1"...)."""
     names = []
@@ -389,6 +442,18 @@ def x11_window_pids(app_id, title="", directory=X11_DIR, displays=None):
         if tier:
             return list(dict.fromkeys(tier))
     return []
+
+
+def x11_pids_of_window(window_pid, app_id="", title=""):
+    """The apps whose sound is that of an X11 window of jff (blocking: run it in a thread).
+
+    A nested Xwayland is a window that is the whole X server: all its clients. Any other X11
+    window is found in the satellite's X server by its class and title.
+    """
+    display = xwayland_display(window_pid) if window_pid else None
+    if display:
+        return x11_client_pids(display)
+    return x11_window_pids(app_id, title)
 
 
 # --- recording and mixing ----------------------------------------------------------------------
@@ -488,7 +553,7 @@ class WindowAudio:
         if now >= self._x11_next:
             self._x11_next = now + X11_POLL
             self._x11_pids = await asyncio.get_running_loop().run_in_executor(
-                None, x11_window_pids, self.app_id, self.title
+                None, x11_pids_of_window, self.window_pid, self.app_id, self.title
             )
         return self._x11_pids
 
@@ -529,11 +594,12 @@ async def _try(window_pid, app_id, title=""):
     print(f"window pid {window_pid}, app_id {app_id!r}, title {title!r}")
     pids = [window_pid]
     if not window_pid or is_x11_bridge(window_pid):
-        pids = x11_window_pids(app_id, title)
+        pids = x11_pids_of_window(window_pid, app_id, title)
+        nested = xwayland_display(window_pid) if window_pid else None
+        what = f"the nested Xwayland on {nested}: all its clients are" if nested else "its app is"
         print(
             f"an X11 window (pid {window_pid} is {process_name(window_pid) or 'unknown'}): "
-            f"the X server says its app is pid {pids or 'unknown'} "
-            f"(displays asked: {x11_displays() or 'none'})"
+            f"the X server says {what} pid {pids or 'unknown'}"
         )
     inputs = await list_sink_inputs()
     if not inputs:

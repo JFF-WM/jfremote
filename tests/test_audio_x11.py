@@ -31,7 +31,8 @@ class FakeX:
     """Just enough of an X server for audio.X11Conn: setup, QueryTree, InternAtom, GetProperty,
     QueryExtension and X-Resource's ResQueryClientIds."""
 
-    def __init__(self, tree, props, pids, number=9):
+    def __init__(self, tree, props, pids, number=9, clients=None):
+        self.clients = clients or {}  # resource base of each connected client -> its pid
         self.tree = tree  # window -> children
         self.props = props  # (window, atom) -> (format, bytes)
         self.pids = pids  # window -> pid of its client
@@ -107,9 +108,13 @@ class FakeX:
             items = len(value) * 8 // fmt if fmt else 0
             body = struct.pack("<IIII", 0, 0, items, 0)
             return self.reply(b1=fmt, body=body, data=value.ljust(pad4(len(value)), b"\0"))
+        if op == XRES and req[1] == 1:  # ResQueryClients: (base, mask) of the server, then each client
+            bases = [0, *self.clients]
+            data = b"".join(struct.pack("<II", b, 0x1FFFFF) for b in bases)
+            return self.reply(body=struct.pack("<I", len(bases)), data=data)
         if op == XRES:  # ResQueryClientIds
             window = struct.unpack("<I", req[8:12])[0]
-            pid = self.pids.get(window, 0)
+            pid = self.pids.get(window) or self.clients.get(window, 0)
             data = struct.pack("<IIII", window, audio.LOCAL_CLIENT_PID, 4, pid)
             return self.reply(body=struct.pack("<I", 1), data=data)
         raise AssertionError(f"request {op} not expected")
@@ -213,3 +218,35 @@ def test_sink_inputs_are_matched_through_any_of_the_pids(monkeypatch):
     assert audio.matching(inputs, 40) == [2]  # a single pid still works
     assert audio.matching(inputs, []) == []
     assert audio.matching(inputs, [0]) == []
+
+
+def test_every_client_of_a_nested_xwayland_is_the_windows(monkeypatch):
+    server = FakeX(tree={ROOT: []}, props={}, pids={}, number=2, clients={0x200000: 4242, 0x400000: 5000, 0x600000: 4242})
+    try:
+        assert audio.x11_client_pids(":2", directory=server.dir) == [4242, 5000]
+        monkeypatch.setattr(audio, "process_name", lambda pid: "xwayland-satell" if pid == 5000 else "")
+        assert audio.x11_client_pids(":2", directory=server.dir) == [4242]  # never the bridge itself
+        assert audio.x11_client_pids(":3", directory=server.dir) == []  # no such server
+    finally:
+        server.close()
+
+
+def test_the_display_of_a_nested_xwayland_comes_from_its_command_line(monkeypatch, tmp_path):
+    cmdline = tmp_path / "cmdline"
+    cmdline.write_bytes(b"Xwayland\0:2\0-geometry\01920x1080\0-fullscreen\0-terminate\0")
+    real_open = open
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: real_open(cmdline if str(path).endswith("/cmdline") else path, *a, **k))
+    monkeypatch.setattr(audio, "process_name", lambda pid: "xwayland")
+    assert audio.xwayland_display(123) == ":2"
+    monkeypatch.setattr(audio, "process_name", lambda pid: "xwayland-satell")
+    assert audio.xwayland_display(123) is None  # the satellite's windows are found by class and title
+
+
+def test_a_nested_xwayland_window_uses_the_clients_and_any_other_the_class(monkeypatch):
+    calls = []
+    monkeypatch.setattr(audio, "xwayland_display", lambda pid: ":2" if pid == 10 else None)
+    monkeypatch.setattr(audio, "x11_client_pids", lambda d: calls.append(("clients", d)) or [7])
+    monkeypatch.setattr(audio, "x11_window_pids", lambda a, t: calls.append(("window", a, t)) or [8])
+    assert audio.x11_pids_of_window(10, "org.freedesktop.Xwayland", "Xwayland on :2") == [7]
+    assert audio.x11_pids_of_window(11, "Game", "My Game") == [8]
+    assert calls == [("clients", ":2"), ("window", "Game", "My Game")]
