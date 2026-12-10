@@ -166,6 +166,18 @@ class VirtualInput:
         pad.write(ecodes.EV_ABS, ecodes.ABS_HAT0Y, max(-1, min(1, int(hat_y))))
         pad.syn()
 
+    def close(self):
+        """Destroy the virtual devices, so a stopped jfremote leaves no pad behind."""
+        with self._lock:
+            devices = (self._keyboard, self._mouse, self._gamepad)
+            self._keyboard = self._mouse = self._gamepad = None
+        for device in devices:
+            if device is not None:
+                try:
+                    device.close()
+                except OSError:
+                    pass
+
     def gamepad_reset(self):
         """Release all gamepad buttons and center all axes (safe if never opened)."""
         if self._gamepad is None:

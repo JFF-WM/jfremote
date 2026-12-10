@@ -3562,9 +3562,12 @@ if __name__ == "__main__":
     print(f"certificate fingerprint (sha256): {CERT_FINGERPRINT}")
     if not devices.all():
         print("No phone is paired yet: run `python jfremote.py pair`")
-    app.run(
-        host=BIND_ADDRESS,
-        port=jfremote_port,
-        certfile=str(CERT_FILE),
-        keyfile=str(KEY_FILE),
-    )
+    try:
+        app.run(
+            host=BIND_ADDRESS,
+            port=jfremote_port,
+            certfile=str(CERT_FILE),
+            keyfile=str(KEY_FILE),
+        )
+    finally:
+        keys.close()
