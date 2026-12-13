@@ -86,7 +86,7 @@ def state_dir():
 
 
 def load_ini(paths):
-    """The first jfremote.ini that can be read, as a dict ({} when there is none)."""
+    """The first config.ini that can be read, as a dict ({} when there is none)."""
     for file_path in paths:
         try:
             with open(os.path.expanduser(file_path), "rb") as f:
@@ -1297,10 +1297,7 @@ def cli_main(argv, ini_paths=None):
     admin.set_defaults(run=cmd_admin)
 
     args = parser.parse_args(argv)
-    ini = load_ini(
-        ini_paths
-        or [os.path.expanduser("~/.config/jfremote.ini"), "config/jfremote.ini"]
-    )
+    ini = load_ini(ini_paths or [os.path.expanduser("~/.config/jfremote/config.ini")])
     return args.run(args, ini, DeviceStore())
 
 

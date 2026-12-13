@@ -24,7 +24,7 @@ Needs Python 3.11+, a running jff, `python-evdev` with write access to `/dev/uin
 and `pactl` or `amixer`.
 
 1. `pip install -r requirements.txt`
-2. Put a token in `~/.config/jfremote.ini` (or `config/jfremote.ini`):
+2. Put a token in `~/.config/jfremote/config.ini`:
 
    ```
    python3 -c "import secrets; print(secrets.token_urlsafe(32))"
@@ -43,7 +43,7 @@ refuses phones outside `local_network_range`.
 
 ## Configuration
 
-`~/.config/jfremote.ini` is read first, then `config/jfremote.ini`:
+The configuration is read from `~/.config/jfremote/config.ini`:
 
 | key                              | meaning                                               |
 | -------------------------------- | ----------------------------------------------------- |
@@ -96,7 +96,7 @@ A device may have 2 game streams and 2 audio streams open at once; a third is re
 
 ## Bluetooth
 
-With `bluetooth = true` in `jfremote.ini` a phone can connect over Bluetooth instead of the network,
+With `bluetooth = true` in `config.ini` a phone can connect over Bluetooth instead of the network,
 for a PC that has no Wi-Fi in common with the phone, or none at all.
 
 - Bluetooth is only a pipe: jfremote registers a serial service (RFCOMM, UUID `4a8f1c52-6b0e-4d3a-9c57-2e1d7a0b9f36`) with BlueZ and pipes every connection to its own HTTPS port. TLS with the pinned certificate, the pairing code and the tokens work exactly as they do on the network, so devices paired over Wi-Fi keep working and nothing is weaker.
@@ -135,7 +135,7 @@ the background, or the connection is lost) the server runs `layer-all unhide`, a
 
 ## Menu cards
 
-`menu.json` is the list the app shows in its menu: `name`, `icon` (a URL or `/static/...`), `url` and an
+`~/.config/jfremote/menu.json` is the list the app shows in its menu: `name`, `icon` (a URL or `/static/...`), `url` and an
 optional `position`. A `url` starting with `http` is opened in the browser on the PC, `/steam`,
 `/commands` open the app's own screens.
 

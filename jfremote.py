@@ -127,12 +127,10 @@ jfremote_port = 5000
 UPLOAD_DIR = os.path.expanduser("~/Downloads")
 
 BASE_DIR = Path(__file__).parent
-MENU_FILE = BASE_DIR / "menu.json"
+CONFIG_DIR = Path(os.path.expanduser("~/.config/jfremote"))
+MENU_FILE = CONFIG_DIR / "menu.json"
 
-config_paths = [
-    os.path.expanduser("~/.config/jfremote.ini"),  # First priority
-    "config/jfremote.ini",  # Fallback
-]
+config_paths = [str(CONFIG_DIR / "config.ini")]
 
 local_network_range = ""  # Default value: the network of this PC
 
@@ -156,7 +154,7 @@ for file_path in config_paths:
 INI = security.load_ini(config_paths)
 if INI.get("api_token"):
     print(
-        "Info: api_token in jfremote.ini is not used any more: pair the phone with `python jfremote.py pair`"
+        "Info: api_token in config.ini is not used any more: pair the phone with `python jfremote.py pair`"
     )
 # windows of these apps (app ids, * and ? allowed) are never captured: the app shows a placeholder
 PRIVATE_APPS = security.parse_private_apps(INI.get("private_apps"))
@@ -218,7 +216,7 @@ try:
     ADMIN_PORT = int(INI.get("admin_port", ADMIN_PORT))
 except (TypeError, ValueError):
     print(
-        "Info: admin_port in jfremote.ini is not a number, the admin page uses the default"
+        "Info: admin_port in config.ini is not a number, the admin page uses the default"
     )
 if not 0 <= ADMIN_PORT <= 65535 or ADMIN_PORT == jfremote_port:
     print(f"Info: admin_port {ADMIN_PORT} cannot be used, the admin page is off")
@@ -575,7 +573,7 @@ JFF_CLICKS = {"BTN_LEFT": "left", "BTN_RIGHT": "right", "BTN_MIDDLE": "middle"}
 
 
 def get_temporary_cursor_size():
-    config_path = os.path.expanduser("~/.config/jfremote.ini")
+    config_path = str(CONFIG_DIR / "config.ini")
 
     try:
         with open(config_path, "rb") as f:
@@ -883,7 +881,7 @@ if not ALLOWED_IP_RANGES:
     print(
         "Warning: this PC's network could not be found, so no phone is let in"
         + (" except over Bluetooth" if BLUETOOTH else "")
-        + ": set local_network_range in jfremote.ini"
+        + ": set local_network_range in config.ini"
     )
 
 # Check if IP is within allowed range
