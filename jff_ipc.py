@@ -13,6 +13,7 @@ track of the pointer itself (every move's reply says where it ended up, and clic
 import json
 import os
 import socket
+import struct
 import threading
 import time
 from glob import glob
@@ -22,21 +23,77 @@ class JffError(Exception):
     pass
 
 
+class UntrustedPeerError(PermissionError):
+    """The process behind a unix socket is not run by this user.
+
+    An `OSError` on purpose: every place that already treats "cannot connect" as a failure
+    (retry, give up, `JffError("cannot talk to jff")`) treats this the same way.
+    """
+
+
+def verify_peer(sock, what="jff"):
+    """Raise `UntrustedPeerError` unless the process on the other end of `sock` runs as this user.
+
+    The kernel reports who listens on a connected unix socket (`SO_PEERCRED`), which a file name
+    cannot fake. Without this, whoever can create a file where a socket is looked for
+    (`/tmp` when `$XDG_RUNTIME_DIR` is unset, which jff itself falls back to) could pose as jff and
+    be handed what the phone sends: pointer moves, window lists, stream requests, phone details.
+    jff's own socket is mode 0600, so a genuine jff always passes.
+    """
+    try:
+        raw = sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+        _pid, uid, _gid = struct.unpack("3i", raw)
+    except (AttributeError, OSError, struct.error) as err:
+        # not knowing who is there is not a reason to trust it
+        raise UntrustedPeerError(
+            f"cannot tell who runs the {what} socket: {err}"
+        ) from err
+    if uid != os.geteuid():
+        raise UntrustedPeerError(
+            f"the {what} socket is run by user {uid}, not by this user ({os.geteuid()}): refusing to use it"
+        )
+
+
+def connect_unix(path, timeout=None, what="jff"):
+    """A connected unix stream socket to `path`, its peer checked with `verify_peer` before use."""
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        if timeout is not None:
+            conn.settimeout(timeout)
+        conn.connect(path)
+        verify_peer(conn, what)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def socket_path():
-    """$JFF_SOCKET, else the first live jff.*.sock in $XDG_RUNTIME_DIR."""
+    """$JFF_SOCKET, else the first live jff.*.sock of this user in $XDG_RUNTIME_DIR.
+
+    Like jff, jfremote falls back to /tmp when $XDG_RUNTIME_DIR is unset. Every candidate is
+    connected to and its peer checked (`verify_peer`), so a socket somebody else left there is
+    skipped rather than used.
+    """
     path = os.environ.get("JFF_SOCKET")
     if path:
         return path
     runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    skipped = []
     for candidate in sorted(glob(os.path.join(runtime, "jff.*.sock"))):
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            probe.connect(candidate)
+            connect_unix(candidate).close()
             return candidate
+        except UntrustedPeerError as err:
+            skipped.append(f"{candidate}: {err}")
         except OSError:
             continue
-        finally:
-            probe.close()
+    if skipped:
+        raise JffError(
+            "only sockets of other users found, not using them: " + "; ".join(skipped)
+        )
     raise JffError("no running jff found (is $JFF_SOCKET or $XDG_RUNTIME_DIR set?)")
 
 
@@ -49,10 +106,8 @@ class _PointerStream:
 
     def __init__(self, path):
         self._buf = b""
-        self._conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._conn = connect_unix(path, timeout=5)
         try:
-            self._conn.settimeout(5)
-            self._conn.connect(path)
             self._conn.sendall(b"pointer-stream\n")
             ack = self._read_line()
         except OSError:
@@ -130,16 +185,24 @@ class WindowStreamConn:
 
     HEADER = 20
 
-    def __init__(self, view_id, fps=60, bitrate_kbps=8000, max_size=None, codec="auto", path=None):
-        words = ["window-stream", str(int(view_id)), "format=framed", f"fps={int(fps)}",
-                 f"bitrate={int(bitrate_kbps)}", f"codec={codec}"]
+    def __init__(
+        self, view_id, fps=60, bitrate_kbps=8000, max_size=None, codec="auto", path=None
+    ):
+        words = [
+            "window-stream",
+            str(int(view_id)),
+            "format=framed",
+            f"fps={int(fps)}",
+            f"bitrate={int(bitrate_kbps)}",
+            f"codec={codec}",
+        ]
         if max_size:
             words.append(f"max={int(max_size[0])}x{int(max_size[1])}")
         self._buf = b""
-        self._conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._conn = None
         try:
-            self._conn.settimeout(10)  # starting the encoder can take a moment
-            self._conn.connect(path or socket_path())
+            # starting the encoder can take a moment
+            self._conn = connect_unix(path or socket_path(), timeout=10)
             # no shutdown(SHUT_WR): jff reads EOF as "the client left" and stops the stream
             self._conn.sendall(" ".join(words).encode() + b"\n")
             line = self._read_line()
@@ -184,8 +247,12 @@ class WindowStreamConn:
         return header + self._read_exact(length), flags
 
     def close(self):
+        if self._conn is None:  # the connection was refused before it existed
+            return
         try:
-            self._conn.shutdown(socket.SHUT_RDWR)  # also wakes a thread blocked in read_frame
+            self._conn.shutdown(
+                socket.SHUT_RDWR
+            )  # also wakes a thread blocked in read_frame
         except OSError:
             pass
         try:
@@ -226,7 +293,9 @@ class Jff:
                     result = (fn(self._stream),)
                     if self.on_timing is not None:
                         done = time.monotonic()
-                        self.on_timing(kind, (got_lock - asked) * 1000, (done - got_lock) * 1000)
+                        self.on_timing(
+                            kind, (got_lock - asked) * 1000, (done - got_lock) * 1000
+                        )
                     return result
                 except _NoStream:
                     if self._stream is not None:
@@ -246,10 +315,7 @@ class Jff:
         if len(line.encode()) > 4096:
             raise JffError("request too long")
         try:
-            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            conn.settimeout(5)
-            with conn:
-                conn.connect(self._path or socket_path())
+            with connect_unix(self._path or socket_path(), timeout=5) as conn:
                 conn.sendall(line.encode() + b"\n")
                 conn.shutdown(socket.SHUT_WR)
                 reply = _read_line(conn)
@@ -289,6 +355,10 @@ class Jff:
     def fullscreen(self, view_id=None):
         self.request("fullscreen" if view_id is None else f"fullscreen {int(view_id)}")
 
+    def toggle_freeze(self, view_id):
+        """Freeze the app behind a window, or thaw it. Returns the reply (`frozen`, `method`)."""
+        return self.request(f"toggle-freeze {int(view_id)}")
+
     def unminimize(self, view_id):
         self.request(f"unminimize {int(view_id)}")
 
@@ -312,7 +382,9 @@ class Jff:
                     raise
                 self._thumb_own = False
         if not whole_container_ok:
-            raise JffError("this jff cannot picture a window alone (update it), and private_apps is set")
+            raise JffError(
+                "this jff cannot picture a window alone (update it), and private_apps is set"
+            )
         return self.request(line)["path"]
 
     def toggle_overview(self):
@@ -326,11 +398,8 @@ class Jff:
 
     def outputs(self):
         """Monitors, read from the snapshot a `watch outputs` connection starts with."""
-        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.settimeout(5)
         try:
-            with conn:
-                conn.connect(self._path or socket_path())
+            with connect_unix(self._path or socket_path(), timeout=5) as conn:
                 conn.sendall(b"watch outputs\n")
                 snapshot = json.loads(_read_line(conn))
         except (OSError, json.JSONDecodeError) as err:
@@ -407,7 +476,9 @@ class Jff:
         scale = float(scale)
         if not 0.25 <= scale <= 10:
             raise JffError(f"bad scale {scale!r}")
-        return float(self.request(f"output-scale {self._monitor(name)} {scale:g}")["scale"])
+        return float(
+            self.request(f"output-scale {self._monitor(name)} {scale:g}")["scale"]
+        )
 
     def layer_all(self, op):
         """`layer-all hide|unhide|get`: put every panel aside (and give its room to the windows),
@@ -526,8 +597,7 @@ class Jff:
     def _watch_clicks(self):
         while True:
             try:
-                conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                conn.connect(self._path or socket_path())
+                conn = connect_unix(self._path or socket_path())
                 conn.sendall(b"watch clicks\n")
                 with conn, conn.makefile("r") as lines:
                     for line in lines:

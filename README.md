@@ -155,3 +155,15 @@ file gives the button its text.
   request per move and keeps track of the pointer itself: the first move after starting puts the
   pointer in the middle of the first monitor, and every click resyncs it.
 - The overview button runs jff's `toggle-overview`.
+- jfremote only talks to a jff (and jfshell) that runs as **your own user**. After connecting, and
+  before sending anything, it asks the kernel who is on the other end of the socket (`SO_PEERCRED`)
+  and drops the connection if it is another user. jff's own socket is mode 0600 in
+  `$XDG_RUNTIME_DIR`, so a genuine jff always passes; the check matters where the socket is looked
+  for in `/tmp` (jff and jfremote both fall back to it when `$XDG_RUNTIME_DIR` is unset), where
+  anybody could otherwise leave a file named `jff.*.sock` and be handed the phone's pointer moves,
+  window lists and stream requests, or the model, IP and MAC of every connected phone (the jfshell
+  update). Set `JFF_SOCKET` for an unusual place; the check applies there too.
+- Gaming Mode uses jff's `window-stream` only in its IPC form (`format=framed`, one connection per
+  stream) and relays it over jfremote's own pinned-TLS, paired-device link. It never uses jff's
+  `ws=` WebSocket server: that is a separate, token-protected network endpoint of jff (loopback only
+  unless an address is given) and not something jfremote needs, so leave it off.

@@ -49,7 +49,7 @@ import jfremote_admin
 import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_security as security
-from jff_ipc import Jff, JffError, WindowStreamConn
+from jff_ipc import Jff, JffError, WindowStreamConn, connect_unix
 from virtual_input import VirtualInput
 
 jff = Jff()
@@ -2428,6 +2428,28 @@ async def game_stream(view_id):
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
 
 
+_freeze_lock = threading.Lock()
+
+
+def set_window_frozen(view_id, frozen, device=None):
+    """Freeze (or thaw) the app behind a window, only when it is not already as asked.
+
+    jff only has `toggle-freeze`, so the state is read first, and under a lock so two asks for the
+    same window cannot undo each other. A window that is gone is not an error: the game ended.
+    Blocking: run in a thread.
+    """
+    with _freeze_lock:
+        view = next((v for v in jff.windows() if v["id"] == view_id), None)
+        if view is None:
+            return
+        if not window_allowed_for_device(view, device):
+            raise JffError("window output is not allowed for this device")
+        if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
+            raise JffError("this window is private")
+        if bool(view.get("frozen")) != bool(frozen):
+            jff.toggle_freeze(view_id)
+
+
 def audio_target(view_id, device=None):
     """The window's process, app id and title for its sound (blocking: run in a thread)."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
@@ -2743,12 +2765,12 @@ def _push_clients_sync(clients):
             continue
         seen.add(sock_path)
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(1.0)
-                sock.connect(str(sock_path))
+            # the message names every paired phone that is connected (model, IP, MAC): only a
+            # jfshell run by this user may get it, not whatever sits at a path in /tmp
+            with connect_unix(str(sock_path), timeout=1.0, what="jfshell") as sock:
                 sock.sendall(message)
             return
-        except OSError:
+        except OSError:  # includes UntrustedPeerError: try the next candidate
             continue
 
 
@@ -3172,6 +3194,25 @@ async def websocket_session(session_id):
                         await websocket.send(
                             json.dumps(
                                 {"error": f"Invalid arguments for mouse_rel: {str(e)}"}
+                            )
+                        )
+                    continue
+
+                # Gaming Mode: freeze the game when the player leaves it (args: window id, true or
+                # false). It is only done when the window is not frozen (or thawed) already.
+                # Entering a window thaws it by itself: jff's `focus` thaws a frozen window.
+                if command == "window_freeze":
+                    try:
+                        view_id, frozen = args
+                        if isinstance(view_id, bool) or not isinstance(view_id, int):
+                            raise ValueError("window id expected")
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, set_window_frozen, view_id, bool(frozen), device
+                        )
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps(
+                                {"error": f"Failed to freeze the window: {str(e)}"}
                             )
                         )
                     continue
