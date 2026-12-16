@@ -49,7 +49,7 @@ import jfremote_admin
 import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_security as security
-from jff_ipc import Jff, JffError, WindowStreamConn, connect_unix
+from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from virtual_input import VirtualInput
 
 jff = Jff()
@@ -2274,6 +2274,9 @@ GAME_BITRATE_MIN, GAME_BITRATE_MAX = 500, 50000
 GAME_CODECS = ("auto", "vaapi", "x264")
 # a blocked read per running stream: its own threads, so a game cannot starve the thumbnails
 game_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-game")
+# the phone cast: one thread reads jff's lines, one writes the phone's frames
+mirror_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-mirror")
+MIRROR_MAX_MESSAGE = 4 * 1024 * 1024 + 64  # jff enforces the real frame limit, this only guards memory
 
 
 def window_stream_permitted(device_id, view_id):
@@ -2424,6 +2427,95 @@ async def game_stream(view_id):
         server_control.unregister_session(sid)
         listener.cancel()
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
+
+
+@app.websocket("/ws/mirror")
+@limit_streams("mirror")
+async def mirror_stream():
+    """The phone's screen as a window on the PC (jff's `phone-cast`), for as long as the app keeps this open.
+
+    Query: title (the window's title), fullscreen=1.
+
+    Server -> app: first text `{"mirror": {"ok": true}}` (or `{"error": ...}` and a close), then text
+    `{"keyframe": true}` whenever jff wants a keyframe, and `{"error": ...}` before a close.
+    App -> server: binary messages, each one jff frame, copied to jff unchanged:
+    `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big endian, flag 1 = keyframe, 2 = end) and one
+    Annex-B access unit; every keyframe starts with SPS + PPS. Sound travels the same way: a frame
+    with flag 4 holds raw PCM (48 kHz, signed 16 bit little endian, stereo, 20 ms or so) and jff
+    plays it. It is just more bytes here, no flag is looked at.
+
+    Nothing is decoded here. Closing this socket closes the window, closing the window closes this
+    socket. It needs the control permission (it opens a window on the PC).
+    """
+    if not ip_in_allowed_range(websocket.remote_addr):
+        await websocket.close(code=1000)
+        return
+
+    device = g.device
+    security.notify_watching(device)
+    loop = asyncio.get_running_loop()
+    title = websocket.args.get("title") or "Phone"
+    fullscreen = websocket.args.get("fullscreen") == "1"
+
+    try:
+        conn = await loop.run_in_executor(mirror_pool, CastConn, title, fullscreen)
+    except JffError as e:
+        await websocket.send(json.dumps({"error": str(e)}))
+        await websocket.close(code=1011)
+        return
+
+    sid = server_control.register_session(
+        device, "mirror", websocket.remote_addr, detail="phone screen"
+    )
+
+    @copy_current_websocket_context
+    async def from_jff():
+        while True:
+            try:
+                line = await loop.run_in_executor(mirror_pool, conn.read_line)
+            except OSError:
+                # the window was closed on the PC (or jff went away)
+                await websocket.send(
+                    json.dumps({"error": "The window was closed on the PC"})
+                )
+                await websocket.close(code=1000)
+                return
+            if line.strip() == "idr":
+                await websocket.send(json.dumps({"keyframe": True}))
+
+    @copy_current_websocket_context
+    async def watch_permission():
+        while True:
+            await asyncio.sleep(1.0)
+            if not security.session_valid(
+                devices, device["id"], security.CONTROL, websocket.remote_addr
+            ):
+                await websocket.close(code=1008)
+                return
+
+    tasks = [asyncio.ensure_future(from_jff()), asyncio.ensure_future(watch_permission())]
+    try:
+        await websocket.send(json.dumps({"mirror": {"ok": True}}))
+        while True:
+            data = await websocket.receive()
+            if not isinstance(data, (bytes, bytearray)):
+                continue  # the app sends frames only
+            if len(data) > MIRROR_MAX_MESSAGE:
+                await websocket.close(code=1009)
+                return
+            try:
+                await loop.run_in_executor(mirror_pool, conn.write, bytes(data))
+            except OSError:
+                await websocket.send(
+                    json.dumps({"error": "The window was closed on the PC"})
+                )
+                await websocket.close(code=1000)
+                return
+    finally:
+        server_control.unregister_session(sid)
+        for task in tasks:
+            task.cancel()
+        conn.close()  # jff closes the window when the connection goes
 
 
 _freeze_lock = threading.Lock()

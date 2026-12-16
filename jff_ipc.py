@@ -261,6 +261,72 @@ class WindowStreamConn:
             pass
 
 
+class CastConn:
+    """One `phone-cast` session: the phone's screen as a window on the PC.
+
+    The direction of `WindowStreamConn` reversed. After jff's JSON reply the connection carries
+    the phone's frames to jff (`[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` + Annex-B, copied
+    unchanged, nothing is decoded or re-framed here) and `idr` lines back ("send a keyframe").
+    jff closes the connection when the window is closed or the cast fails, and closes the window
+    when this connection closes.
+    """
+
+    def __init__(self, title="Phone", fullscreen=False, path=None):
+        # the title goes into a one line request: no control characters, no line breaks
+        title = "".join(c for c in str(title) if c.isprintable())[:60].strip() or "Phone"
+        words = ["phone-cast"]
+        if fullscreen:
+            words.append("fullscreen")
+        words.append("title=" + title)
+        self._buf = b""
+        self._conn = None
+        try:
+            self._conn = connect_unix(path or socket_path(), timeout=10)
+            self._conn.sendall(" ".join(words).encode() + b"\n")
+            line = self._read_line()
+        except OSError as err:
+            self.close()
+            raise JffError(f"cannot talk to jff: {err}") from err
+        try:
+            self.info = json.loads(line)
+        except json.JSONDecodeError as err:
+            self.close()
+            raise JffError(f"bad reply from jff: {line!r}") from err
+        if not self.info.get("ok"):
+            self.close()
+            raise JffError(self.info.get("error", "phone-cast failed"))
+        self._conn.settimeout(None)
+
+    def _read_line(self):
+        while b"\n" not in self._buf:
+            chunk = self._conn.recv(4096)
+            if not chunk:
+                raise OSError("jff closed the connection")
+            self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line.decode(errors="replace")
+
+    def read_line(self):
+        """The next line jff sent (`idr`); blocking, run it in a thread. OSError when jff hung up."""
+        return self._read_line()
+
+    def write(self, data):
+        """Pass bytes of the phone's stream on to jff (blocking, run it in a thread)."""
+        self._conn.sendall(data)
+
+    def close(self):
+        if self._conn is None:
+            return
+        try:
+            self._conn.shutdown(socket.SHUT_RDWR)  # also wakes a thread blocked in read_line
+        except OSError:
+            pass
+        try:
+            self._conn.close()
+        except OSError:
+            pass
+
+
 class Jff:
     def __init__(self, path=None):
         self._path = path
