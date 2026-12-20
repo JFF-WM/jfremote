@@ -48,6 +48,7 @@ from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 import jfremote_admin
 import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
+import jfremote_notifications as phone_notifications
 import jfremote_security as security
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from virtual_input import VirtualInput
@@ -156,6 +157,9 @@ if INI.get("api_token"):
     print(
         "Info: api_token in config.ini is not used any more: pair the phone with `python jfremote.py pair`"
     )
+# the phone's notifications are shown on this desktop (jfconnect forwards them), unless the ini says no
+PHONE_NOTIFICATIONS = INI.get("phone_notifications", True) is not False
+phone_notification_limits = phone_notifications.RateLimiter()
 # windows of these apps (app ids, * and ? allowed) are never captured: the app shows a placeholder
 PRIVATE_APPS = security.parse_private_apps(INI.get("private_apps"))
 # what the admin page added or removed (the ini is left alone): kept across restarts
@@ -1212,6 +1216,34 @@ async def app_icon(icon_name):
 
 
 DESKTOP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,200}$")
+
+
+@app.route("/api/phone_notification", methods=["POST"])
+async def phone_notification():
+    """A notification of the phone (jfconnect's notification service), shown on the desktop."""
+    if not PHONE_NOTIFICATIONS:
+        return (
+            jsonify(
+                {
+                    "error": "notifications from the phone are off on this PC (phone_notifications = false)"
+                }
+            ),
+            403,
+        )
+    note = phone_notifications.parse(await request.get_json(silent=True))
+    if note is None:
+        return jsonify({"error": "a notification needs a title or a text"}), 400
+    now = time.monotonic()
+    if not phone_notification_limits.allow(g.device["id"], now):
+        wait = phone_notification_limits.wait(g.device["id"], now)
+        return (
+            jsonify({"error": "too many notifications, try again later"}),
+            429,
+            {"Retry-After": str(wait)},
+        )
+    if not phone_notifications.show(note):
+        return jsonify({"error": "notify-send is not installed on the PC"}), 501
+    return jsonify({"status": "ok"})
 
 
 @app.route("/launch_app", methods=["POST"])
@@ -2276,7 +2308,9 @@ GAME_CODECS = ("auto", "vaapi", "x264")
 game_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-game")
 # the phone cast: one thread reads jff's lines, one writes the phone's frames
 mirror_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-mirror")
-MIRROR_MAX_MESSAGE = 4 * 1024 * 1024 + 64  # jff enforces the real frame limit, this only guards memory
+MIRROR_MAX_MESSAGE = (
+    4 * 1024 * 1024 + 64
+)  # jff enforces the real frame limit, this only guards memory
 
 
 def window_stream_permitted(device_id, view_id):
@@ -2493,7 +2527,10 @@ async def mirror_stream():
                 await websocket.close(code=1008)
                 return
 
-    tasks = [asyncio.ensure_future(from_jff()), asyncio.ensure_future(watch_permission())]
+    tasks = [
+        asyncio.ensure_future(from_jff()),
+        asyncio.ensure_future(watch_permission()),
+    ]
     try:
         await websocket.send(json.dumps({"mirror": {"ok": True}}))
         while True:
