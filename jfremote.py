@@ -51,6 +51,7 @@ import jfremote_bluetooth as bluetooth
 import jfremote_notifications as phone_notifications
 import jfremote_security as security
 import jff_theme
+import phone_screen
 import virtual_touch
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from virtual_input import VirtualInput
@@ -92,6 +93,12 @@ async def recover_hidden_layers():
 
 
 @app.before_serving
+async def recover_phone_screens():
+    # a window an earlier run left on a phone's screen comes back
+    await asyncio.get_running_loop().run_in_executor(None, phone_screens.start)
+
+
+@app.before_serving
 async def start_admin_page():
     global admin_stop, admin_task
     if not ADMIN_PORT:
@@ -121,6 +128,7 @@ async def save_device_state():
     # leave the monitors as they were found, whatever the phones asked for
     scales.shutdown()
     layers.shutdown()
+    phone_screens.shutdown()
 
 
 local_network_range = ""
@@ -537,6 +545,8 @@ def window_allowed_for_device(view, device):
     """True only when `device` is allowed to see the output `view` lives on."""
     if device is None:
         return True
+    if phone_screens.owns(device["id"], view.get("id")):
+        return True  # it came from an allowed one
     live_device = devices.get(device["id"]) or device
     return security.output_allowed(live_device, view.get("output"))
 
@@ -1686,6 +1696,11 @@ scales = OutputScales(
 )
 
 
+phone_screens = phone_screen.PhoneScreens(
+    jff, security.state_dir() / "phone_screens.json"
+)
+
+
 # --- panels: the phone can ask for them to be hidden while it is connected --------------------------
 
 
@@ -2325,10 +2340,12 @@ def window_stream_permitted(device_id, view_id):
         return False
     if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
         return False
-    return security.output_allowed(device, view.get("output"))
+    return window_allowed_for_device(view, device)
 
 
-def open_game_stream(view_id, max_w, max_h, fps, bitrate, codec, device=None):
+def open_game_stream(
+    view_id, max_w, max_h, fps, bitrate, codec, device=None, phone_scale=None
+):
     """Ask jff to encode a window (blocking: run in a thread). Private or disallowed-output windows are never streamed."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
     if view is None:
@@ -2337,7 +2354,14 @@ def open_game_stream(view_id, max_w, max_h, fps, bitrate, codec, device=None):
         raise JffError("window output is not allowed for this device")
     if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
         raise JffError("this window is private")
-    return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
+    if phone_scale is None:
+        return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
+    phone_screens.show(device["id"], view_id, max_w, max_h, phone_scale)
+    try:
+        return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
+    except JffError:
+        phone_screens.release(device["id"])
+        raise
 
 
 def limit_streams(kind):
@@ -2371,6 +2395,8 @@ async def game_stream(view_id):
     """A window as H.264 for Gaming Mode, for as long as the app keeps this open.
 
     Query: w, h (the box the picture must fit, px), fps, bitrate (kbps), codec (auto|vaapi|x264).
+    phone_scale=N takes the window off the PC's monitors, onto a virtual one of w x h drawn at that
+    scale, until this socket has been closed for a few seconds (see phone_screen.py).
 
     Server -> app: first a text message `{"stream": {width, height, fps, encoder, gpu}}` (or
     `{"error": ...}` and a close), then one binary message per jff frame: the 20 byte header
@@ -2392,6 +2418,14 @@ async def game_stream(view_id):
     fps = clamp_int(args.get("fps"), 1, GAME_FPS_MAX, 60)
     bitrate = clamp_int(args.get("bitrate"), GAME_BITRATE_MIN, GAME_BITRATE_MAX, 8000)
     codec = args.get("codec") if args.get("codec") in GAME_CODECS else "auto"
+    phone_scale = None
+    if "phone_scale" in args:
+        try:
+            phone_scale = float(args["phone_scale"])
+        except ValueError:
+            phone_scale = math.nan
+        if not math.isfinite(phone_scale):
+            phone_scale = 2.0
 
     try:
         conn = await loop.run_in_executor(
@@ -2404,6 +2438,7 @@ async def game_stream(view_id):
             bitrate,
             codec,
             device,
+            phone_scale,
         )
     except JffError as e:
         await websocket.send(json.dumps({"error": str(e)}))
@@ -2463,6 +2498,8 @@ async def game_stream(view_id):
         server_control.unregister_session(sid)
         listener.cancel()
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
+        if phone_scale is not None:
+            loop.run_in_executor(None, phone_screens.release, device["id"])
 
 
 @app.websocket("/ws/mirror")
@@ -3322,6 +3359,13 @@ async def websocket_session(session_id):
                         )
                     continue
 
+                # Send to phone is over: the window goes back to its monitor without the wait
+                if command == "phone_screen_end":
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, phone_screens.end, device["id"]
+                    )
+                    continue
+
                 # The phone took the fingers away (a system gesture, the screen was left)
                 if command == "window_touch_cancel":
                     g.touch.cancel()
@@ -3680,6 +3724,7 @@ async def websocket_session(session_id):
                         response = {
                             "touchpad_speed": config.get("touchpad_speed"),
                             "scroll_speed": config.get("scroll_speed"),
+                            "phone_screen": True,
                             # whether `window_touch` works with the jff that is running
                             "window_touch": await asyncio.get_running_loop().run_in_executor(
                                 None, virtual_touch.supported
