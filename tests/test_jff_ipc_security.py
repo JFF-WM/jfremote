@@ -211,3 +211,14 @@ def test_connect_unix_names_what_it_refused(runtime, monkeypatch):
     as_other_user(monkeypatch)
     with pytest.raises(UntrustedPeerError, match="jfshell"):
         connect_unix(fake.path, timeout=1.0, what="jfshell")
+
+
+def test_window_stream_asks_for_a_keyframe():
+    ours, jffs = socket.socketpair()
+    stream = WindowStreamConn.__new__(WindowStreamConn)
+    stream._conn = ours
+    stream.request_keyframe()
+    assert jffs.recv(16) == b"idr\n"
+    jffs.close()
+    stream.request_keyframe()  # jff went away: no error
+    stream.close()

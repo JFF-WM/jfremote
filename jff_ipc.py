@@ -246,6 +246,13 @@ class WindowStreamConn:
             raise OSError("absurd frame length from jff")
         return header + self._read_exact(length), flags
 
+    def request_keyframe(self):
+        """Ask jff for a keyframe now. An older jff ignores it."""
+        try:
+            self._conn.sendall(b"idr\n")
+        except (OSError, AttributeError):
+            pass  # the stream is over, read_frame tells
+
     def close(self):
         if self._conn is None:  # the connection was refused before it existed
             return

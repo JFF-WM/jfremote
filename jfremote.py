@@ -2406,6 +2406,8 @@ async def game_stream(view_id):
     `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big endian, flag 1 = keyframe, 2 = end of
     stream) and the Annex-B access unit. Every keyframe carries SPS + PPS, and jff starts with one.
 
+    App -> server: the text `keyframe` when the decoder lost its place and needs one.
+
     jff stops encoding when this socket closes. It needs the control permission, like the pad.
     """
     if not ip_in_allowed_range(websocket.remote_addr):
@@ -2451,9 +2453,10 @@ async def game_stream(view_id):
 
     @copy_current_websocket_context
     async def listen():
-        # nothing is asked of the app, but a closed socket only shows up while somebody receives
+        # also how a closed socket shows up: only while somebody receives
         while True:
-            await websocket.receive()
+            if await websocket.receive() == "keyframe":
+                conn.request_keyframe()
 
     listener = asyncio.ensure_future(listen())
     sid = server_control.register_session(
