@@ -17,7 +17,8 @@ BINDIR  = $(PREFIX)/bin
 APPDIR  = $(PREFIX)/share/jfremote
 
 PY_FILES = jff_ipc.py jfremote.py jfremote_admin.py jfremote_audio.py \
-           jfremote_bluetooth.py jfremote_notifications.py jfremote_security.py virtual_input.py
+           jfremote_bluetooth.py jfremote_notifications.py jfremote_security.py virtual_input.py \
+           virtual_touch.py jff_theme.py
 
 .PHONY: install uninstall
 

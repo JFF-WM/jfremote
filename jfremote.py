@@ -50,6 +50,8 @@ import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_notifications as phone_notifications
 import jfremote_security as security
+import jff_theme
+import virtual_touch
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from virtual_input import VirtualInput
 
@@ -2912,14 +2914,39 @@ def clear_active_clients():
     _write_json_atomic(JFREMOTE_CLIENTS_FILE, {"clients": []})
 
 
+THEME_POLL_SECONDS = 2
+
+
+async def follow_theme():
+    """Tell this phone the colours of jff's config, now and whenever the file is saved with others."""
+    watch = jff_theme.ThemeWatch()
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            changed, theme = await loop.run_in_executor(None, watch.poll)
+        except Exception as e:
+            print(f"theme: {e}")
+            changed = False
+        if changed:
+            try:
+                await websocket.send(json.dumps({"theme": theme}))
+            except Exception:
+                return  # the phone went away meanwhile
+        await asyncio.sleep(THEME_POLL_SECONDS)
+
+
 @app.websocket("/ws")
 async def handle_client():
     # what this phone asked of the monitors is held until this socket closes
     g.scale_session = uuid.uuid4().hex
+    g.touch = virtual_touch.TouchSession()
     sid = server_control.register_session(g.device, "control", websocket.remote_addr)
     try:
         await websocket_session(sid)
     finally:
+        if g.get("theme_task") is not None:
+            g.theme_task.cancel()
+        g.touch.close()  # jff cancels the fingers that were still down
         with ACTIVE_CLIENTS_LOCK:
             ACTIVE_CLIENTS.pop(sid, None)
         asyncio.create_task(push_clients_to_jfshell())
@@ -2983,6 +3010,9 @@ async def websocket_session(session_id):
 
     await asyncio.get_running_loop().run_in_executor(None, _register_initial_client)
     asyncio.create_task(push_clients_to_jfshell())
+    g.theme_task = asyncio.ensure_future(
+        copy_current_websocket_context(follow_theme)()
+    )
 
     while True:
         try:
@@ -3006,6 +3036,7 @@ async def websocket_session(session_id):
                 and '"ping"' not in message
                 and '"window_pointer"' not in message
                 and '"window_pointer_drag"' not in message
+                and '"window_touch"' not in message
                 and '"jff_ping"' not in message
                 and '"gamepad_state"' not in message
                 and '"gamepad_button"' not in message
@@ -3260,6 +3291,40 @@ async def websocket_session(session_id):
                         await websocket.send(
                             json.dumps({"error": f"Failed to drag: {str(e)}"})
                         )
+                    continue
+
+                # Direct touch: the phone's fingers as fingers on the window (jff's virtual
+                # touchscreen). Args are [window id, phone time in ms, [[phase, finger, fx, fy], ...]]
+                # with every finger that changed at that moment, phase is "down", "move" or "up".
+                if command == "window_touch":
+                    try:
+                        view_id, phone_ms, changes = args
+                        if type(view_id) is not int or type(phone_ms) is not int:
+                            raise ValueError("whole numbers expected")
+                        changes = virtual_touch.parse_changes(changes)
+                        rect = None
+                        if g.touch.needs_rect(view_id, changes):
+                            # read again, not taken from window_rect: the last touch may have moved it
+                            rect = await asyncio.get_running_loop().run_in_executor(
+                                None, _read_window_rect, view_id, device
+                            )
+                            if rect is None:
+                                raise ValueError("the window is gone or not allowed")
+                            if not g.touch.ready():
+                                await asyncio.get_running_loop().run_in_executor(
+                                    None, g.touch.open
+                                )
+                        # no reply on success: a moving finger sends it many times a second
+                        g.touch.apply(view_id, phone_ms, changes, rect)
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to touch: {str(e)}"})
+                        )
+                    continue
+
+                # The phone took the fingers away (a system gesture, the screen was left)
+                if command == "window_touch_cancel":
+                    g.touch.cancel()
                     continue
 
                 if command == "move_cursor":
@@ -3615,6 +3680,10 @@ async def websocket_session(session_id):
                         response = {
                             "touchpad_speed": config.get("touchpad_speed"),
                             "scroll_speed": config.get("scroll_speed"),
+                            # whether `window_touch` works with the jff that is running
+                            "window_touch": await asyncio.get_running_loop().run_in_executor(
+                                None, virtual_touch.supported
+                            ),
                         }
                         await websocket.send(json.dumps(response))
                     except Exception as e:
