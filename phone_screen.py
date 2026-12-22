@@ -128,6 +128,13 @@ class PhoneScreens:
         except JffError:
             return None
 
+    @staticmethod
+    def _inside(at, view):
+        if at is None or view.get("x") is None or view.get("y") is None:
+            return False
+        dx, dy = at[0] - view["x"], at[1] - view["y"]
+        return 0 <= dx <= view.get("width", 0) and 0 <= dy <= view.get("height", 0)
+
     def _pointer_back(self, at):
         # jff takes the pointer along with the window, someone may be using it at the PC
         if at is not None:
@@ -166,6 +173,7 @@ class PhoneScreens:
             "sticky": bool(view.get("sticky")),
             "asked": [width, height, scale, full],
             "users": 1,
+            "pointer": pointer,
         }
         screen["output"] = self._create(width, height, scale)
         self._screens[phone] = screen
@@ -208,6 +216,9 @@ class PhoneScreens:
             view = self._window(view_id)
         except JffError as err:
             print(f"phone screen: {err}")
+        # a touch leaves the pointer on the phone's screen: then it goes where it was before
+        if view is not None and view.get("output") == output and self._inside(pointer, view):
+            pointer = screen.get("pointer") or pointer
         # somebody may have moved the window away meanwhile: then it stays where they put it
         if view is not None and view.get("output") == output:
             if view.get("fullscreen"):

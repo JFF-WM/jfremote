@@ -170,3 +170,14 @@ def test_a_game_goes_fullscreen_and_comes_back(tmp_path, was):
     assert "output create 1920x864" in jff.log
     screens.shutdown()
     assert {k: v for k, v in jff.view.items() if k != "width"} == before
+
+
+@pytest.mark.parametrize("at, back", [((3000, 300), "10 20"), ((50, 60), "50 60")])
+def test_the_pointer_does_not_stay_on_the_phones_screen(tmp_path, at, back):
+    jff = FakeJff(x=100, y=100)
+    screens = make(tmp_path, jff)
+    screens.show("a", 7, 2400, 1080, 2)
+    jff.view.update(x=2560, y=0)
+    jff.cursor_position = lambda: at
+    screens.shutdown()
+    assert jff.log[-1] == f"move-cursor {back}"
