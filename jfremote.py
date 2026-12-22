@@ -2344,7 +2344,7 @@ def window_stream_permitted(device_id, view_id):
 
 
 def open_game_stream(
-    view_id, max_w, max_h, fps, bitrate, codec, device=None, phone_scale=None
+    view_id, max_w, max_h, fps, bitrate, codec, device=None, phone_scale=None, phone_full=False
 ):
     """Ask jff to encode a window (blocking: run in a thread). Private or disallowed-output windows are never streamed."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
@@ -2356,7 +2356,9 @@ def open_game_stream(
         raise JffError("this window is private")
     if phone_scale is None:
         return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
-    phone_screens.show(device["id"], view_id, max_w, max_h, phone_scale)
+    phone_screens.show(
+        device["id"], view_id, max_w, max_h, phone_scale, phone_full
+    )
     try:
         return WindowStreamConn(view_id, fps, bitrate, (max_w, max_h), codec)
     except JffError:
@@ -2396,7 +2398,8 @@ async def game_stream(view_id):
 
     Query: w, h (the box the picture must fit, px), fps, bitrate (kbps), codec (auto|vaapi|x264).
     phone_scale=N takes the window off the PC's monitors, onto a virtual one of w x h drawn at that
-    scale, until this socket has been closed for a few seconds (see phone_screen.py).
+    scale, until this socket has been closed for a few seconds (see phone_screen.py), fullscreen instead of
+    maximized with phone_full=1.
 
     Server -> app: first a text message `{"stream": {width, height, fps, encoder, gpu}}` (or
     `{"error": ...}` and a close), then one binary message per jff frame: the 20 byte header
@@ -2439,6 +2442,7 @@ async def game_stream(view_id):
             codec,
             device,
             phone_scale,
+            args.get("phone_full") == "1",
         )
     except JffError as e:
         await websocket.send(json.dumps({"error": str(e)}))

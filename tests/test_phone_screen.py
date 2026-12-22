@@ -158,3 +158,15 @@ def test_what_cannot_be_sent(tmp_path):
     screens.show("a", 7, 2400, 1080, 2)
     with pytest.raises(JffError):
         screens.show("b", 7, 2400, 1080, 2)
+
+
+@pytest.mark.parametrize("was", [False, True])
+def test_a_game_goes_fullscreen_and_comes_back(tmp_path, was):
+    jff = FakeJff(fullscreen=was)
+    before = {k: v for k, v in jff.view.items() if k != "width"}
+    screens = make(tmp_path, jff)
+    screens.show("a", 7, 1920, 864, 1, full=True)
+    assert jff.view["fullscreen"] and "maximize 7" not in jff.log
+    assert "output create 1920x864" in jff.log
+    screens.shutdown()
+    assert {k: v for k, v in jff.view.items() if k != "width"} == before

@@ -47,22 +47,26 @@ class PhoneScreens:
         screen = self._screens.get(phone)
         return screen is not None and screen["window"] == view_id
 
-    def show(self, phone, view_id, width, height, scale):
-        """Bring a window to the phone. A phone that comes back in time finds it still there."""
+    def show(self, phone, view_id, width, height, scale, full=False):
+        """Bring a window to the phone, maximized or, for a game, fullscreen (`full`).
+
+        A phone that comes back in time finds it still there.
+        """
         width, height = (max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
         scale = max(SCALE_MIN, min(SCALE_MAX, float(scale)))
+        asked = [width, height, scale, bool(full)]
         with self._lock:
             self._cancel(phone)
             screen = self._screens.get(phone)
             if screen is not None:
-                if screen["window"] == view_id and screen["asked"] == [width, height, scale]:
+                if screen["window"] == view_id and screen["asked"] == asked:
                     if any(v["id"] == view_id for v in self._jff.windows()):
                         screen["users"] += 1
                         return
                 self._end(phone)
             if any(s["window"] == view_id for s in self._screens.values()):
                 raise JffError("this window is on another phone")
-            self._screens[phone] = self._send(phone, view_id, width, height, scale)
+            self._screens[phone] = self._send(phone, view_id, *asked)
 
     def release(self, phone):
         """The phone stopped watching. The window waits a little, the wifi may only have blinked."""
@@ -142,7 +146,7 @@ class PhoneScreens:
             f"output create {round(width / scale)}x{round(height / scale)}"
         )["output"]
 
-    def _send(self, phone, view_id, width, height, scale):
+    def _send(self, phone, view_id, width, height, scale, full):
         view = self._window(view_id)
         if view is None:
             raise JffError(f"no window with id {view_id}")
@@ -160,17 +164,20 @@ class PhoneScreens:
             "fullscreen": bool(view.get("fullscreen")),
             "minimized": bool(view.get("minimized")),
             "sticky": bool(view.get("sticky")),
-            "asked": [width, height, scale],
+            "asked": [width, height, scale, full],
             "users": 1,
         }
         screen["output"] = self._create(width, height, scale)
         self._screens[phone] = screen
         self._save()
         try:
-            if screen["fullscreen"]:
+            if screen["fullscreen"] and not full:
                 self._jff.request(f"unfullscreen {view_id}")
             self._jff.request(f"move-to-monitor {screen['output']} {view_id}")
-            self._jff.request(f"maximize {view_id}")
+            if not full:
+                self._jff.request(f"maximize {view_id}")
+            elif not screen["fullscreen"]:
+                self._jff.request(f"fullscreen {view_id}")
         except JffError:
             self._end(phone)
             raise
