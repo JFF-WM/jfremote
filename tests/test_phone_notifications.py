@@ -1,6 +1,10 @@
 """Tests: the phone's notifications on the desktop (jfremote_notifications)."""
 
+import base64
+import os
+import struct
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -105,3 +109,111 @@ def test_a_phone_that_floods_is_slowed_down():
     assert limiter.allow("a", 10.6) is False
     assert limiter.wait("a", 12.5) == 0
     assert limiter.allow("a", 12.5) is True
+
+
+def png(width=96, height=96):
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", width, height) + b"rest"
+
+
+def jpeg(width=640, height=480):
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF" + bytes(10)
+    # a Huffman table before the frame: its marker is in the frame headers' range
+    table = b"\xff\xc4" + struct.pack(">H", 5) + b"abc"
+    frame = b"\xff\xc0" + struct.pack(">HBHH", 17, 8, height, width) + bytes(12)
+    return b"\xff\xd8" + app0 + table + frame + b"\xff\xda"
+
+
+def sent(data):
+    return base64.urlsafe_b64encode(data).decode()
+
+
+def test_the_pictures_are_read():
+    note = notes.parse({"title": "Ana", "icon": sent(png()), "picture": sent(jpeg())})
+    assert note["icon"] == png()
+    assert note["picture"] == jpeg()
+    assert notes.picture_size(jpeg()) == ("jpg", 640, 480)
+
+
+def test_a_bad_picture_is_left_out_and_the_words_stay():
+    bad = [
+        5,
+        "",
+        "not base64!",
+        sent(b"<svg/>"),
+        sent(b"GIF89a"),
+        sent(png(50000, 50000)),
+        sent(jpeg(65000, 10)),
+        sent(png(0, 5)),
+        sent(png()[:18]),
+        sent(jpeg()[:20]),
+        sent(b"\xff\xd8" + b"\xff\xe0\x00\x00" * 50),
+        sent(png() + bytes(notes.PICTURE_BYTES)),
+    ]
+    for value in bad:
+        assert notes.parse({"app": "X", "title": "t", "icon": value}) == {
+            "app": "X",
+            "title": "t",
+            "text": "",
+        }
+
+
+def test_pictures_are_private_files_and_the_same_one_is_kept_once(tmp_path):
+    folder = tmp_path / "pictures"
+    path = notes.save_picture(png(), folder)
+    assert path.read_bytes() == png() and path.suffix == ".png"
+    assert folder.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert notes.save_picture(png(), folder) == path
+    assert notes.save_picture(jpeg(), folder).suffix == ".jpg"
+    assert len(list(folder.iterdir())) == 2
+
+
+def test_old_pictures_go(tmp_path, monkeypatch):
+    day = 86400
+    old = notes.save_picture(png(1, 1), tmp_path, now=0)
+    used = notes.save_picture(png(2, 2), tmp_path, now=0)
+    notes.save_picture(png(2, 2), tmp_path, now=6 * day)
+    notes.forget_old_pictures(tmp_path, now=8 * day)
+    assert not old.exists() and used.exists()
+    monkeypatch.setattr(notes, "PICTURES_KEPT", 2)
+    for side in (3, 4):
+        notes.save_picture(png(side, side), tmp_path, now=(4 + side) * day)
+    notes.forget_old_pictures(tmp_path, now=8 * day)
+    assert not used.exists() and len(os.listdir(tmp_path)) == 2
+
+
+def shown(note, folder, with_pictures):
+    ran, done = [], threading.Event()
+
+    def run(args, **kwargs):
+        ran.append(args)
+        done.set()
+
+    def pictures(*args):
+        try:
+            with_pictures(*args)
+        except Exception:
+            raise
+        else:
+            done.set()
+
+    assert notes.show(note, lambda name: "ns", run, pictures, folder)
+    assert done.wait(5)
+    return ran
+
+
+def test_a_note_with_pictures_is_shown_with_them(tmp_path):
+    got = []
+    note = notes.parse({"title": "Ana", "icon": sent(png()), "picture": sent(jpeg())})
+    ran = shown(note, tmp_path, lambda *args: got.append(args))
+    assert ran == []
+    assert got[0][1].read_bytes() == png() and got[0][2].read_bytes() == jpeg()
+
+
+def test_when_the_pictures_fail_the_words_are_still_shown(tmp_path):
+    def fail(*args):
+        raise RuntimeError("no session bus")
+
+    note = notes.parse({"title": "Ana", "icon": sent(png())})
+    ran = shown(note, tmp_path, fail)
+    assert len(ran) == 1 and "Ana" in ran[0]
