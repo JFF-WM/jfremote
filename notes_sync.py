@@ -281,7 +281,8 @@ class NotesStore:
                 written = {}
                 break
             written[name] = both
-        if fields.get("trashed") and now["written"] > change["base"]:
+        seen = change["was"] == {"title": now["title"], "text": now["text"]}
+        if fields.get("trashed") and now["written"] > change["base"] and not seen:
             del fields["trashed"]  # somebody wrote in it here since the phone saw it
         if written and now["trashed"] and "trashed" not in fields:
             fields["trashed"] = 0

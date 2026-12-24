@@ -161,6 +161,14 @@ def test_a_note_written_here_is_not_thrown_away(pc):
     assert pc.notes()[A]["trashed"] == 0
 
 
+def test_what_the_phone_wrote_itself_can_be_thrown_away(pc):
+    pc.add(A, "l", "x")
+    pc.store.sync(0, [change(text="y", was={"title": "l", "text": "x"})])
+    # its answer got lost: the phone still has the old number
+    pc.store.sync(0, [change(trashed=1, was={"title": "l", "text": "y"})])
+    assert pc.notes()[A]["trashed"] > 0
+
+
 def test_a_deleted_note(pc):
     pc.run("INSERT INTO deleted VALUES (?, 30)", A)
     pc.store.sync(0, [change(pinned=True)])
