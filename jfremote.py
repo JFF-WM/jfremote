@@ -3005,8 +3005,8 @@ THEME_POLL_SECONDS = 2
 
 
 async def follow_theme():
-    """Tell this phone the colours of jff's config, now and whenever the file is saved with others."""
-    watch = jff_theme.ThemeWatch()
+    """Tell this phone the colours of jff, now and whenever they change."""
+    watch = jff_theme.ThemeWatch(jff)
     loop = asyncio.get_running_loop()
     while True:
         try:
