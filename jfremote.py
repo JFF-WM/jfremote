@@ -35,6 +35,7 @@ from quart import (
     jsonify,
     Response,
     request,
+    send_file,
     websocket,
 )
 import functools
@@ -49,6 +50,7 @@ import jfremote_admin
 import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_notifications as phone_notifications
+import notes_sync
 import jfremote_security as security
 import jff_theme
 import phone_screen
@@ -170,6 +172,9 @@ if INI.get("api_token"):
 # the phone's notifications are shown on this desktop (jfconnect forwards them), unless the ini says no
 PHONE_NOTIFICATIONS = INI.get("phone_notifications", True) is not False
 phone_notification_limits = phone_notifications.RateLimiter()
+# jfshell's notes are synced with the phones, unless the ini says no
+PHONE_NOTES = INI.get("phone_notes", True) is not False
+notes_store = notes_sync.NotesStore()
 # windows of these apps (app ids, * and ? allowed) are never captured: the app shows a placeholder
 PRIVATE_APPS = security.parse_private_apps(INI.get("private_apps"))
 # what the admin page added or removed (the ini is left alone): kept across restarts
@@ -1256,6 +1261,44 @@ async def phone_notification():
     if not phone_notifications.show(note):
         return jsonify({"error": "notify-send is not installed on the PC"}), 501
     return jsonify({"status": "ok"})
+
+
+@app.route("/api/notes/sync", methods=["POST"])
+async def notes_sync_route():
+    """The phone's changes to jfshell's notes in, everything new since its last time out."""
+    if not PHONE_NOTES:
+        return jsonify({"error": "notes are off on this PC (phone_notes = false)"}), 403
+    body = await request.get_json(silent=True)
+    try:
+        if not isinstance(body, dict):
+            raise ValueError("a sync is an object")
+        since = body.get("since", 0)
+        raw = body.get("changes", [])
+        if isinstance(since, bool) or not isinstance(since, int):
+            raise ValueError("since is not a number")
+        if not isinstance(raw, list) or len(raw) > notes_sync.MAX_CHANGES:
+            raise ValueError("too many changes at once")
+        changes = [notes_sync.parse_change(change) for change in raw]
+    except (ValueError, notes_sync.NotesError) as e:
+        return jsonify({"error": str(e)}), 400
+    try:
+        found = await asyncio.get_running_loop().run_in_executor(
+            None, notes_store.sync, since, changes
+        )
+    except notes_sync.NotesError as e:
+        return jsonify({"error": str(e)}), 503
+    return jsonify(found)
+
+
+@app.route("/api/notes/images/<name>")
+async def notes_image(name):
+    """An image of a note. Its name never means another picture, so the phone may keep it."""
+    path = notes_store.image(name) if PHONE_NOTES else None
+    if path is None:
+        return jsonify({"error": "no such image"}), 404
+    response = await send_file(path)
+    response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    return response
 
 
 @app.route("/launch_app", methods=["POST"])
@@ -2979,6 +3022,24 @@ async def follow_theme():
         await asyncio.sleep(THEME_POLL_SECONDS)
 
 
+async def follow_notes():
+    """Tell this phone when a note changed, with the number of the change: it syncs then."""
+    watch = notes_sync.NotesWatch(notes_store)
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            cursor = await loop.run_in_executor(None, watch.poll)
+        except Exception as e:
+            print(f"notes: {e}")
+            cursor = None
+        if cursor is not None:
+            try:
+                await websocket.send(json.dumps({"notes": cursor}))
+            except Exception:
+                return  # the phone went away meanwhile
+        await asyncio.sleep(THEME_POLL_SECONDS)
+
+
 @app.websocket("/ws")
 async def handle_client():
     # what this phone asked of the monitors is held until this socket closes
@@ -2990,6 +3051,8 @@ async def handle_client():
     finally:
         if g.get("theme_task") is not None:
             g.theme_task.cancel()
+        if g.get("notes_task") is not None:
+            g.notes_task.cancel()
         g.touch.close()  # jff cancels the fingers that were still down
         with ACTIVE_CLIENTS_LOCK:
             ACTIVE_CLIENTS.pop(sid, None)
@@ -3057,6 +3120,10 @@ async def websocket_session(session_id):
     g.theme_task = asyncio.ensure_future(
         copy_current_websocket_context(follow_theme)()
     )
+    if PHONE_NOTES:
+        g.notes_task = asyncio.ensure_future(
+            copy_current_websocket_context(follow_notes)()
+        )
 
     while True:
         try:
@@ -3735,6 +3802,11 @@ async def websocket_session(session_id):
                             # whether `window_touch` works with the jff that is running
                             "window_touch": await asyncio.get_running_loop().run_in_executor(
                                 None, virtual_touch.supported
+                            ),
+                            # whether jfshell's notes can be synced
+                            "notes": PHONE_NOTES
+                            and await asyncio.get_running_loop().run_in_executor(
+                                None, notes_store.supported
                             ),
                         }
                         await websocket.send(json.dumps(response))
