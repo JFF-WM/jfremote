@@ -36,6 +36,13 @@ LAUNCHERS = re.compile(
     re.IGNORECASE,
 )
 
+# helpers for games that say they are one
+TOOLS = re.compile(
+    r"goverlay|protonplus|protonup|protontricks|winetricks|mangohud|mangojuice|gamescope|vkbasalt|"
+    r"gamemode|steamtinkerlaunch|boilr|antimicrox|sc-controller|piper$",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class Game:
@@ -45,6 +52,7 @@ class Game:
     command: list
     cover: Path | None = None
     cover_url: str | None = None  # when the PC has no picture of it
+    icon: str | None = None  # an application's, by name
     last_played: int = 0  # seconds since 1970, 0 for never or not known
     minutes: int = 0
     steam_id: str | None = None  # its windows are named steam_app_<this>
@@ -62,6 +70,7 @@ class Game:
             "name": self.name,
             "store": self.store,
             "cover": cover,
+            "icon": f"/app_icon/{quote(self.icon, safe='')}" if self.icon else None,
             "last_played": self.last_played,
             "minutes": self.minutes,
         }
@@ -116,6 +125,8 @@ class Scanner:
         ):
             try:
                 games += read()
+            except ModuleNotFoundError as err:
+                print(f"games: {read.__name__} needs {err.name}: pip install -r requirements.txt")
             except Exception as err:
                 print(f"games: {read.__name__}: {err!r}")
         return games
@@ -587,6 +598,8 @@ def desktop_games(apps, taken):
             continue
         if not name or LAUNCHERS.search(number) or LAUNCHER_LINKS.search(line):
             continue
+        if TOOLS.search(number.removesuffix(".desktop")) or TOOLS.search(name):
+            continue
         if same_name(name) in taken:
             continue
         games.append(
@@ -596,6 +609,7 @@ def desktop_games(apps, taken):
                 store="PC",
                 command=["gtk-launch", number.removesuffix(".desktop")],
                 cover=_icon_file(app),
+                icon=_icon_name(app),
             )
         )
     return games
@@ -605,6 +619,12 @@ def _icon_file(app):
     icon = app.get_icon()
     path = icon.get_file().get_path() if hasattr(icon, "get_file") else None
     return _file(path) if path else None
+
+
+def _icon_name(app):
+    icon = app.get_icon()
+    names = icon.get_names() if hasattr(icon, "get_names") else None
+    return names[0] if names else None
 
 
 def same_name(name):
@@ -660,4 +680,4 @@ if __name__ == "__main__":  # what it finds here
     from gi.repository import Gio
 
     for found in GameLibrary(apps=Gio.AppInfo.get_all).games():
-        print(f"{found.store:8} {found.name}{'' if found.cover else '  (no cover on this PC)'}")
+        print(f"{found.store:8} {found.name}{'' if found.cover or found.icon else '  (no picture)'}")

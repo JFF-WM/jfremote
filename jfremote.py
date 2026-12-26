@@ -1478,8 +1478,8 @@ installed_games = game_library.GameLibrary(apps=Gio.AppInfo.get_all)
 
 @app.route("/api/games")
 async def api_games():
-    """Every installed game as JSON: id, name, store, cover (a path here, an https URL or null),
-    last_played (seconds since 1970, 0 for not known) and minutes played."""
+    """Every installed game as JSON: id, name, store, cover (a path here, an https URL or null), icon
+    (a path here or null, of an application), last_played (seconds since 1970, 0 for not known) and minutes played."""
     loop = asyncio.get_running_loop()
     games = await loop.run_in_executor(None, installed_games.games)
     return jsonify([game.to_json() for game in games])

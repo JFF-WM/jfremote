@@ -177,7 +177,8 @@ def test_faugus_and_epic(home):
 
 
 class App:
-    def __init__(self, number, name, kinds="Game;", line="game", show=True):
+    def __init__(self, number, name, kinds="Game;", line="game", show=True, icon=None):
+        self.icon = icon
         self.values = (number, name, kinds, line, show)
 
     get_id = lambda self: self.values[0]  # noqa: E731
@@ -185,21 +186,31 @@ class App:
     get_categories = lambda self: self.values[2]  # noqa: E731
     get_commandline = lambda self: self.values[3]  # noqa: E731
     should_show = lambda self: self.values[4]  # noqa: E731
-    get_icon = lambda self: None  # noqa: E731
+
+    def get_icon(self):
+        return self.icon
+
+
+class Icon:
+    def get_names(self):
+        return ["super tux", "tux"]
 
 
 def test_applications_that_are_games():
     apps = [
-        App("org.supertuxkart.desktop", "SuperTuxKart"),
+        App("org.supertuxkart.desktop", "SuperTuxKart", icon=Icon()),
         App("steam.desktop", "Steam"),
         App("Ori.desktop", "ORI!", line="ori"),
         App("x.desktop", "Dota 2", line="steam steam://rungameid/570"),
         App("protonup.desktop", "ProtonUp-Qt", "Utility;Game;"),
+        App("io.github.benjamimgois.goverlay.desktop", "Goverlay"),
+        App("com.vysp3r.ProtonPlus.desktop", "ProtonPlus"),
         App("gimp.desktop", "GIMP", "Graphics;"),
         App("hidden.desktop", "Hidden", show=False),
     ]
     games = desktop_games(apps, {same_name("Ori")})
     assert [game.command for game in games] == [["gtk-launch", "org.supertuxkart"]]
+    assert games[0].to_json()["icon"] == "/app_icon/super%20tux"
 
 
 def test_the_library(home, capsys):
