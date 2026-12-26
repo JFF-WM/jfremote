@@ -3,3 +3,5 @@ evdev
 websockets>=10.0
 cryptography
 segno>=1.5
+vdf
+pyyaml

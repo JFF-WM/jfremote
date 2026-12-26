@@ -50,6 +50,7 @@ import jfremote_admin
 import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_notifications as phone_notifications
+import game_library
 import notes_sync
 import jfremote_security as security
 import jff_theme
@@ -1470,6 +1471,29 @@ async def api_steam():
             for name, game in sorted((games or {}).items())
         ]
     )
+
+
+installed_games = game_library.GameLibrary(apps=Gio.AppInfo.get_all)
+
+
+@app.route("/api/games")
+async def api_games():
+    """Every installed game as JSON: id, name, store, cover (a path here, an https URL or null),
+    last_played (seconds since 1970, 0 for not known) and minutes played."""
+    loop = asyncio.get_running_loop()
+    games = await loop.run_in_executor(None, installed_games.games)
+    return jsonify([game.to_json() for game in games])
+
+
+@app.route("/api/games/<number>/cover")
+async def api_game_cover(number):
+    loop = asyncio.get_running_loop()
+    cover = await loop.run_in_executor(None, installed_games.cover, number)
+    if cover is None:
+        return jsonify({"error": "no cover"}), 404
+    data, kind = cover
+    headers = {"Content-Type": kind, "Cache-Control": "private, max-age=86400"}
+    return data, 200, headers
 
 
 # --- monitors: switch one off while you watch something on another -------------------------

@@ -43,11 +43,11 @@ VIEW = "view"  # the window list and thumbnails
 CONTROL = "control"  # pointer, keys, scripts, uploads, everything else (includes view)
 PERMISSIONS = (VIEW, CONTROL)
 
-# The menu is the app's Menu screen: the applications and Steam lists, the commands (scripts),
+# The menu is the app's Menu screen: the applications, games and Steam lists, the commands (scripts),
 # monitors and the cards of menu.json, with the links they open. It is off for every phone until
 # someone allows it (admin page, jfshell panel or `jfremote.py menu`), on top of view/control.
 MENU_ROUTES = ("/api/menu", "/api/apps", "/api/steam", "/scripts", "/launch_app")
-MENU_ROUTE_PREFIXES = ("/api/monitors",)  # also /api/monitors/<name>/<op>
+MENU_ROUTE_PREFIXES = ("/api/monitors", "/api/games")  # also /api/monitors/<name>/<op>, covers
 # websocket commands of /ws. get_clipboard is here because it hands the PC's clipboard (often a
 # password or a token) to the phone and only the Clipboard card of the menu uses it. set_clipboard
 # is not: the viewer, share and voice input send text through it.
