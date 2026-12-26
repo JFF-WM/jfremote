@@ -3066,8 +3066,60 @@ async def follow_notes():
         await asyncio.sleep(THEME_POLL_SECONDS)
 
 
+class PadRumble:
+    """The vibration of the virtual gamepad on its way to one phone, only the newest."""
+
+    def __init__(self):
+        self._loop = asyncio.get_running_loop()
+        self._changed = asyncio.Event()
+        self._motors = (0, 0, 0.0)
+
+    def set(self, strong, weak, until):
+        def apply():
+            self._motors = (strong, weak, until)
+            self._changed.set()
+
+        try:
+            self._loop.call_soon_threadsafe(apply)
+        except RuntimeError:
+            pass  # jfremote is stopping
+
+    async def follow(self):
+        """Sends `{"rumble": [strong, weak, ms]}` (motors 0 to 255). The phone stops by itself after
+        `ms`, so a vibration that goes on is said again, and one whose end got lost does not."""
+        again = None
+        while True:
+            try:
+                await asyncio.wait_for(self._changed.wait(), again)
+            except asyncio.TimeoutError:
+                pass
+            self._changed.clear()
+            strong, weak, until = self._motors
+            left = until - time.monotonic()
+            on = left > 0 and (strong or weak)
+            again = RUMBLE_MAX_S * 0.75 if on and left > RUMBLE_MAX_S else None
+            ms = int(min(left, RUMBLE_MAX_S) * 1000) if on else 0
+            motors = [-(-m // 257) if on else 0 for m in (strong, weak)]
+            await websocket.send(json.dumps({"rumble": [*motors, ms]}))
+            await asyncio.sleep(0.015)  # games set it with every frame
+
+
+RUMBLE_MAX_S = 2.0
+pad_player = None  # the PadRumble of the phone that last used the gamepad
+
+
+def rumble_changed(strong, weak, seconds):
+    if pad_player is not None:
+        until = math.inf if seconds is None else time.monotonic() + seconds
+        pad_player.set(strong, weak, until)
+
+
+keys.on_rumble = rumble_changed
+
+
 @app.websocket("/ws")
 async def handle_client():
+    global pad_player
     # what this phone asked of the monitors is held until this socket closes
     g.scale_session = uuid.uuid4().hex
     g.touch = virtual_touch.TouchSession()
@@ -3079,6 +3131,10 @@ async def handle_client():
             g.theme_task.cancel()
         if g.get("notes_task") is not None:
             g.notes_task.cancel()
+        if g.get("rumble_task") is not None:
+            g.rumble_task.cancel()
+            if pad_player is g.rumble:
+                pad_player = None
         g.touch.close()  # jff cancels the fingers that were still down
         with ACTIVE_CLIENTS_LOCK:
             ACTIVE_CLIENTS.pop(sid, None)
@@ -3104,6 +3160,7 @@ jff_ping_tasks = (
 
 
 async def websocket_session(session_id):
+    global pad_player
     client_ip = websocket.remote_addr
 
     # close the connection if the ip isn't whitin the allowed range
@@ -3150,6 +3207,10 @@ async def websocket_session(session_id):
         g.notes_task = asyncio.ensure_future(
             copy_current_websocket_context(follow_notes)()
         )
+    g.rumble = PadRumble()
+    g.rumble_task = asyncio.ensure_future(
+        copy_current_websocket_context(g.rumble.follow)()
+    )
 
     while True:
         try:
@@ -3950,6 +4011,7 @@ async def websocket_session(session_id):
                             )
                         )
                         continue
+                    pad_player = g.rumble
                     try:
                         keys.gamepad_button(args[0], int(args[1]))
                     except Exception as e:
@@ -3964,6 +4026,7 @@ async def websocket_session(session_id):
                             json.dumps({"error": "Invalid arguments for gamepad_state"})
                         )
                         continue
+                    pad_player = g.rumble
                     try:
                         keys.gamepad_state(*args)
                     except Exception as e:
@@ -3973,6 +4036,8 @@ async def websocket_session(session_id):
                     continue
 
                 if command == "gamepad_reset":
+                    if pad_player is g.rumble:
+                        pad_player = None
                     keys.gamepad_reset()
                     continue
 

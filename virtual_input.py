@@ -5,7 +5,13 @@ jfremote creates its own keyboard and mouse. jff sees them like any other device
 access to /dev/uinput (see the README).
 """
 
+import ctypes
+import fcntl
+import os
+import select
+import struct
 import threading
+import time
 
 MODIFIERS = {
     "S": "KEY_LEFTSHIFT",
@@ -45,13 +51,141 @@ def parse_key(spec):
 def _evdev():
     try:
         import evdev
+        import evdev.ff
     except ImportError as err:
         raise VirtualInputError("install python-evdev to send keys and clicks") from err
     return evdev
 
 
+class Vibration:
+    """What the games asked the virtual gamepad to play, added up like a pad with two motors does."""
+
+    def __init__(self):
+        self._effects = {}  # id -> (strong, weak, ms, 0 for no end)
+        self._ends = {}  # id of a playing effect -> when it is over, None for no end
+
+    def upload(self, effect, strong, weak, ms):
+        self._effects[effect] = (strong, weak, ms)
+        if effect in self._ends:  # a new strength for one that plays
+            self.play(effect, 1)
+
+    def erase(self, effect):
+        self._effects.pop(effect, None)
+        self._ends.pop(effect, None)
+
+    def play(self, effect, count):
+        if count <= 0 or effect not in self._effects:
+            self._ends.pop(effect, None)
+            return
+        ms = self._effects[effect][2]
+        self._ends[effect] = time.monotonic() + ms * count / 1000 if ms else None
+
+    def now(self):
+        """`(strong, weak, seconds)`: the motors, 0 to 65535, and for how long, None for no end."""
+        now = time.monotonic()
+        for effect in [e for e, end in self._ends.items() if end is not None and end <= now]:
+            del self._ends[effect]
+        if not self._ends:
+            return 0, 0, 0.0
+        strong, weak = (
+            min(65535, sum(self._effects[effect][motor] for effect in self._ends))
+            for motor in (0, 1)
+        )
+        ends = [end for end in self._ends.values()]
+        return strong, weak, None if None in ends else max(ends) - now
+
+
+# linux/uinput.h and linux/input.h
+_EVENT = struct.Struct("@llHHi")
+_EV_FF, _EV_UINPUT = 0x15, 0x0101
+_UPLOAD, _ERASE = 1, 2
+_FF_RUMBLE = 0x50
+
+
+def _ui_ioctl(number, size, both):
+    return (3 if both else 1) << 30 | size << 16 | ord("U") << 8 | number
+
+
+class VibrationReader(threading.Thread):
+    """Answers the games that make the virtual gamepad vibrate, and tells `on_change(strong, weak,
+    seconds)`. A game waits for the answer when it uploads an effect, so this runs as long as the pad
+    is there. evdev's own `begin_upload` answers only the first of the requests the kernel holds.
+    """
+
+    def __init__(self, fd, ff, on_change, ioctl=fcntl.ioctl):
+        super().__init__(name="jfremote-rumble", daemon=True)
+        self._fd, self._ff, self._on_change, self._ioctl = fd, ff, on_change, ioctl
+        self._stop_read, self._stop_write = os.pipe()
+        self._vibration = Vibration()
+
+    def run(self):
+        try:
+            while True:
+                ready = select.select([self._fd, self._stop_read], [], [])[0]
+                if self._stop_read in ready:
+                    return
+                try:
+                    data = os.read(self._fd, _EVENT.size * 32)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    return
+                whole = len(data) - len(data) % _EVENT.size
+                for _, _, kind, code, value in _EVENT.iter_unpack(data[:whole]):
+                    if self._heard(kind, code, value):
+                        self._on_change(*self._vibration.now())
+        except (OSError, ValueError) as err:
+            print(f"rumble: stopped: {err}")
+        finally:
+            os.close(self._stop_read)
+
+    def stop(self):
+        """Ends the thread, before the pad is closed."""
+        os.close(self._stop_write)
+        if self.is_alive():
+            self.join(2)
+
+    def _heard(self, kind, code, value):
+        """One event of the kernel. True when the motors may have changed."""
+        if kind == _EV_FF:
+            if code not in self._vibration._effects:
+                return False  # the gain, which is left alone
+            self._vibration.play(code, value)
+            return True
+        if kind != _EV_UINPUT or code not in (_UPLOAD, _ERASE):
+            return False
+        request = (self._ff.UInputUpload if code == _UPLOAD else self._ff.UInputErase)()
+        request.request_id = value
+        size = ctypes.sizeof(request)
+        begin = 200 if code == _UPLOAD else 202
+        try:
+            self._ioctl(self._fd, _ui_ioctl(begin, size, True), request)
+        except OSError:
+            return False  # the game gave up waiting
+        request.retval = 0
+        if code == _UPLOAD:
+            effect = request.effect
+            motors = effect.u.ff_rumble_effect
+            if effect.type == _FF_RUMBLE:
+                self._vibration.upload(
+                    effect.id,
+                    motors.strong_magnitude,
+                    motors.weak_magnitude,
+                    effect.ff_replay.length,
+                )
+        else:
+            self._vibration.erase(request.effect_id)
+        try:
+            self._ioctl(self._fd, _ui_ioctl(begin + 1, size, False), request)
+        except OSError:
+            pass
+        return True
+
+
 class VirtualInput:
     def __init__(self):
+        self.on_rumble = lambda strong, weak, seconds: None  # called on a thread
+        self._rumble = None
         self._lock = threading.Lock()
         self._keyboard = None
         self._mouse = None
@@ -96,8 +230,15 @@ class VirtualInput:
                         (ecodes.ABS_HAT0X, hat),
                         (ecodes.ABS_HAT0Y, hat),
                     ],
+                    ecodes.EV_FF: [ecodes.FF_RUMBLE],
                 }
                 self._gamepad = self._create(UInput, caps, "jfremote gamepad")
+                self._rumble = VibrationReader(
+                    self._gamepad.fd,
+                    evdev.ff,
+                    lambda *motors: self.on_rumble(*motors),
+                )
+                self._rumble.start()
             return {
                 "keyboard": self._keyboard,
                 "mouse": self._mouse,
@@ -185,6 +326,9 @@ class VirtualInput:
         with self._lock:
             devices = (self._keyboard, self._mouse, self._gamepad)
             self._keyboard = self._mouse = self._gamepad = None
+            rumble, self._rumble = self._rumble, None
+        if rumble is not None:
+            rumble.stop()
         for device in devices:
             if device is not None:
                 try:

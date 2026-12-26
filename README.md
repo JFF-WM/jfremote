@@ -8,6 +8,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 
 - Pointer: move, click, scroll, screen zoom (jff's `zoom` magnifier, the `zoom` command) and window drag, through jff's IPC (`jff_ipc.py`).
 - Keys: typed through a virtual keyboard (`virtual_input.py`, uinput).
+- Gamepad: a virtual one that vibrates. What a game asks of its motors goes to the phone that last used the pad, as `{"rumble": [strong, weak, ms]}` on `/ws` (motors 0 to 255).
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
 - Windows for the app: `GET /api/windows`, `POST /api/windows/<id>/focus`, and `/ws/windows`, which streams the window list and live thumbnails (jff's `window-thumbnail`, sent as JPEG) only while a client keeps it open.
