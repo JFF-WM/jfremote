@@ -176,7 +176,7 @@ def _read_line(conn):
 
 
 class WindowStreamConn:
-    """One `window-stream` session over its own jff connection (framed H.264 access units).
+    """One `window-stream` session (`output-stream` with `output`, a monitor) over its own jff connection (framed H.264 access units).
 
     jff stops the stream when this connection closes, so the stream cannot outlive jfremote or the
     phone that asked for it. Each frame is `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big
@@ -186,11 +186,21 @@ class WindowStreamConn:
     HEADER = 20
 
     def __init__(
-        self, view_id, fps=60, bitrate_kbps=8000, max_size=None, codec="auto", path=None
+        self,
+        view_id,
+        fps=60,
+        bitrate_kbps=8000,
+        max_size=None,
+        codec="auto",
+        path=None,
+        output=None,
     ):
         words = [
-            "window-stream",
-            str(int(view_id)),
+            *(
+                ["output-stream", output, "cursor=off"]
+                if output
+                else ["window-stream", str(int(view_id))]
+            ),
             "format=framed",
             f"fps={int(fps)}",
             f"bitrate={int(bitrate_kbps)}",

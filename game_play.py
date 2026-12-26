@@ -22,6 +22,7 @@ LOOK_S = 0.25  # between two looks at the windows
 QUIET_S = 6.0  # no window and no process for this long: the game is over
 OPEN_S = 60.0  # the same before its first window: Steam syncs the saves first
 START_S = 240.0  # processes, but no window
+ADOPT_S = 12.0  # an app that runs already opens the new window itself, without the mark
 FREEZE_TRIES = 5  # an X11 window can be frozen once the X server knows it has the keyboard
 
 # freezing one of these would stop more than the game
@@ -31,9 +32,12 @@ SHARED = re.compile(r"^(steam(webhelper)?$|heroic|net\.lutris|lutris|com\.usebot
 class Play:
     """One game on one phone's monitor."""
 
-    def __init__(self, phone, game, size):
-        self.phone, self.game, self.size = phone, game, size
+    def __init__(self, phone, game, size, scale=1):
+        self.phone, self.game, self.size, self.scale = phone, game, size, scale
+        self.desk = not game.command  # a monitor for any app, no game
         self.output = None
+        self.area = None  # x, y, width, height on the desktop
+        self.opened = []  # (application, the windows there were, when)
         self.users = 1
         self.windows = set()  # every window that was on the monitor
         self.arranged = set()
@@ -41,7 +45,7 @@ class Play:
         self.alive = self.shown = time.monotonic()  # last seen: a process, a window
         self.looked = 0.0
         self.own = False  # the game's own process was there, not only its launcher's
-        self.freeze = True
+        self.freeze = not self.desk
 
     @property
     def marks(self):
@@ -50,6 +54,15 @@ class Play:
         if link:  # a Steam that runs already starts the game itself, with this
             marks.append(f"SteamGameId={link.rsplit('/', 1)[1]}")
         return marks
+
+
+def same_app(application, app_id):
+    """Whether a window with this app id is likely of that desktop file."""
+    application, app_id = application.casefold(), (app_id or "").casefold()
+    last = app_id.rsplit(".", 1)[-1]
+    return bool(app_id) and (
+        application in (app_id, last) or application.rsplit(".", 1)[-1] in (app_id, last)
+    )
 
 
 def running(marks, proc=Path("/proc")):
@@ -99,7 +112,7 @@ class GamePlays:
         with self._lock:
             return {game.id for game in games if self._known(game, views)}
 
-    def enter(self, phone, game, width, height):
+    def enter(self, phone, game, width, height, scale=1):
         """The phone wants to play: starts the game, or brings back the one it left."""
         size = tuple(max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
         with self._lock:
@@ -107,24 +120,30 @@ class GamePlays:
             play = self._plays.get(phone)
             if play is not None:
                 here = any(o.get("name") == play.output for o in self._jff.outputs())
-                if play.game.id == game.id and play.size == size and here:
+                same = (play.game.id, play.size, play.scale) == (game.id, size, scale)
+                if same and here:
                     play.users += 1
                     return play
                 self._leave(play)
-            if any(other.game.id == game.id for other in self._plays.values()):
+            if game.command and any(
+                other.game.id == game.id for other in self._plays.values()
+            ):
                 raise JffError("this game is on another phone")
-            play = Play(phone, game, size)
+            play = Play(phone, game, size, scale)
             play.pointer = self._pointer()
             play.output = self._jff.request(f"output create {size[0]}x{size[1]}")["output"]
             self._plays[phone] = play
             self._save()
             try:
+                if scale != 1:
+                    self._try(f"output-scale {play.output} {scale:g}")
+                self.measure(play)
                 for mark in play.marks:
                     self._jff.request(f"open-on {play.output} {mark}")
                 views = self._known(game, self._jff.windows())
                 for view in reversed(views):  # the one in front last
                     self._bring(play, view)
-                if not views:
+                if not views and game.command:
                     self._launch(play)
             except JffError as err:
                 self._leave(play)
@@ -132,6 +151,39 @@ class GamePlays:
                     raise JffError("this needs a newer jff (open-on)") from err
                 raise
             return play
+
+    def measure(self, play):
+        """Where the monitor is now, others can come and go."""
+        for output in self._jff.outputs():
+            if output.get("name") == play.output:
+                play.area = tuple(output[key] for key in ("x", "y", "width", "height"))
+
+    def area(self, phone):
+        play = self._plays.get(phone)
+        return play and play.area
+
+    def open(self, play, application):
+        """Start a desktop file (its id, without `.desktop`) on the monitor of `play`."""
+        there = {view["id"] for view in self._jff.windows()}
+        play.opened.append((application, there, time.monotonic()))
+        self._jff.request(
+            f"spawn-sh env {play.marks[0]} gtk-launch {shlex.quote(application)}"
+        )
+
+    def _adopt(self, play, views):
+        now = time.monotonic()
+        play.opened = [one for one in play.opened if now - one[2] < ADOPT_S]
+        for one in list(play.opened):
+            for view in views:
+                if view["id"] in one[1] or not same_app(one[0], view.get("app_id")):
+                    continue
+                play.opened.remove(one)
+                if view.get("output") != play.output:
+                    self._bring(play, view)
+                break
+
+    def put_away(self, number):
+        self._try(f"minimize {number}")
 
     def release(self, play):
         """The phone stopped watching. The game waits a little, the wifi may only have blinked."""
@@ -162,7 +214,10 @@ class GamePlays:
 
     def front(self, play):
         """The window to show, None when the game has none now."""
-        self._look(play)
+        if play.desk:
+            self._adopt(play, self._jff.windows())
+        else:
+            self._look(play)
         # a Steam that was started here has its own window, no use once the game runs
         after = play.own and len(play.marks) > 1
         views = [
@@ -236,7 +291,8 @@ class GamePlays:
         play.arranged.add(number)
         width, height = play.size
         big = view["width"] * view["height"] >= width * height * 0.3
-        if not view.get("fullscreen") and (view.get("maximized") or big):
+        big = (view.get("maximized") or big) and not play.desk
+        if big and not view.get("fullscreen"):
             self._try(f"fullscreen {number}")
         # or it would go out of sight when somebody at the PC changes workspace
         if not view.get("sticky"):

@@ -321,6 +321,7 @@ class AdminSite:
             return jsonify(
                 {
                     "uri": info["uri"],
+                    "code": security.typed_code(info["code"]),
                     "qr": await loop.run_in_executor(None, qr_data_uri, info["uri"]),
                     "expires": info["expires"],
                     "host": info["host"],
@@ -856,6 +857,7 @@ $("show").addEventListener("click", async () => {
     if (data.bluetooth) info.push("Bluetooth adapter " + data.bluetooth + ": pair the phone with this PC in the Bluetooth settings first");
     if (data.bluetooth_missing) info.push("Bluetooth is on in the ini, but no adapter was found");
     if (data.others.length) info.push("This PC is also at " + data.others.join(", ") + " (type one above to use it)");
+    info.push("In a browser on another computer: open https://" + data.host + ":" + data.port + " and type " + data.code);
     $("pairinfo").textContent = info.join(". ");
     $("pairstate").className = "";
     $("cancel").classList.remove("hidden");

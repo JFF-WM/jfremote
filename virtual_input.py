@@ -272,6 +272,14 @@ class VirtualInput:
             keyboard.write(ecodes.EV_KEY, code, 0)
         keyboard.syn()
 
+    def key(self, name, down):
+        """Hold a key, or let go of it."""
+        ecodes = _evdev().ecodes
+        code = self._code(name, "KEY_")
+        keyboard = self._device("keyboard")
+        keyboard.write(ecodes.EV_KEY, code, 1 if down else 0)
+        keyboard.syn()
+
     def click(self, button, action="full"):
         """action: press, release, or full (both)."""
         ecodes = _evdev().ecodes

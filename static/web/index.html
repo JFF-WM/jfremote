@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jfremote</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/web/style.css">
+<script type="module" src="/static/web/app.js"></script>
+</head>
+<body>
+<main id="pair" class="card" hidden>
+  <h1>Pair this browser</h1>
+  <p>On the PC, run <code>jfremote pair</code> and type the code it shows.</p>
+  <form id="pairform">
+    <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="11" placeholder="XXXXX-XXXXX" aria-label="Pairing code">
+    <button class="main">Pair</button>
+  </form>
+  <p id="pairerror" class="error"></p>
+</main>
+
+<main id="blocked" class="card" hidden>
+  <h1 id="blockedtitle"></h1>
+  <p id="blockedtext"></p>
+  <button id="again" class="main">Try again</button>
+</main>
+
+<main id="home" hidden>
+  <header>
+    <nav>
+      <button data-tab="games" class="on">Games</button>
+      <button data-tab="apps">Apps</button>
+    </nav>
+    <input id="search" type="search" placeholder="Search" aria-label="Search">
+    <button id="empty">Open an empty screen</button>
+    <button id="back" class="main" hidden>Back to the screen</button>
+  </header>
+  <p id="listnote" class="dim"></p>
+  <div id="list"></div>
+</main>
+
+<section id="screen" hidden>
+  <canvas id="picture"></canvas>
+  <div id="status"></div>
+  <div id="bar">
+    <button id="handle" aria-label="Menu">☰</button>
+    <div id="tools" hidden>
+      <button id="addapp">Open an app</button>
+      <button id="lock">Lock the mouse</button>
+      <button id="sound">Sound: on</button>
+      <button id="full">Fullscreen</button>
+      <button id="exit">Exit</button>
+    </div>
+  </div>
+  <div id="note" hidden></div>
+</section>
+</body>
+</html>

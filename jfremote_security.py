@@ -51,6 +51,7 @@ MENU_ROUTE_PREFIXES = (
     "/api/monitors",  # also /api/monitors/<name>/<op>
     "/api/games",  # and their covers
     "/ws/play",
+    "/ws/screen",
 )
 # websocket commands of /ws. get_clipboard is here because it hands the PC's clipboard (often a
 # password or a token) to the phone and only the Clipboard card of the menu uses it. set_clipboard
@@ -58,6 +59,13 @@ MENU_ROUTE_PREFIXES = (
 MENU_COMMANDS = frozenset(
     {"execute_script", "open_steam_game", "open_url", "open_custom_url", "get_clipboard"}
 )
+
+# a browser keeps its token here: a page cannot put it in a header of a websocket. The prefix ties it
+# to this host over https, and no script can read it
+COOKIE = "__Host-jfremote"
+COOKIE_SECONDS = 400 * 24 * 3600
+# what can be typed: no letters that look like digits
+CODE_LETTERS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 PAIR_SECONDS = 120  # how long a pairing code lives
 PAIR_MAX_WRONG_CODES = 3  # wrong codes before the open pairing is closed
@@ -604,7 +612,8 @@ class DeviceStore:
         """Opens a pairing: returns (code, expiry). Only a hash of the code is stored."""
         if permissions not in PERMISSIONS:
             raise ValueError(f"access must be one of: {', '.join(PERMISSIONS)}")
-        code = secrets.token_urlsafe(16)
+        # short enough to type into a browser, and three guesses are all there are
+        code = "".join(secrets.choice(CODE_LETTERS) for _ in range(10))
         expires = time.time() + seconds
         data = {
             "code_hash": hash_token(code),
@@ -679,6 +688,17 @@ def allows(have, needed):
     return have == CONTROL or (have == VIEW and needed == VIEW)
 
 
+# the page, whether this browser is paired, and what browsers ask for by themselves (there is none):
+# that is no failed attempt
+PUBLIC = (
+    "/",
+    "/web/session",
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+)
+
+
 def required_permission(method, path):
     """What a request needs: None (nothing: the app's icon files), VIEW or CONTROL.
 
@@ -686,6 +706,8 @@ def required_permission(method, path):
     also a route that does not exist yet, is control.
     """
     if path.startswith("/static/"):
+        return None
+    if method in ("GET", "HEAD") and path in PUBLIC:
         return None
     if path == "/ws/windows":
         return VIEW
@@ -699,6 +721,20 @@ def required_permission(method, path):
 def bearer_token(headers):
     header = headers.get("Authorization", "")
     return header[7:].strip() if header.startswith("Bearer ") else ""
+
+
+def cookie_token(headers):
+    for part in headers.get("Cookie", "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == COOKIE:
+            return value
+    return ""
+
+
+def same_origin(headers):
+    """Whether a page of this server asks: another one could use the cookie of the browser."""
+    host = headers.get("Host", "")
+    return bool(host) and headers.get("Origin", "").lower() == f"https://{host}".lower()
 
 
 class AttemptLimiter:
@@ -815,6 +851,12 @@ def check_request(store, limiter, headers, ip, method, path):
         return None, (429, "too many failed attempts, try again later", left)
 
     token = bearer_token(headers)
+    if not token and (cookie := cookie_token(headers)):
+        asks_only = method in ("GET", "HEAD") and not path.startswith("/ws")
+        if not asks_only and not same_origin(headers):
+            log_event(f"refused ip={_printable(ip)} {method} {_printable(path)}: from another page")
+            return None, (403, "asked by another page", 0)
+        token = cookie
     device = store.find_by_token(token) if token else None
     if device is None:
         reason = "wrong token" if token else "no token"
@@ -1040,6 +1082,10 @@ def open_pairing(store, ini, permissions, host=None, port=None):
     }
 
 
+def typed_code(code):
+    return f"{code[:5]}-{code[5:]}"
+
+
 def cmd_pair(args, ini, store):
     permissions = VIEW if args.view_only else CONTROL
     try:
@@ -1061,6 +1107,9 @@ def cmd_pair(args, ini, store):
     )
     _print_qr(uri)
     print(f"\nOr paste this link in the app:\n{uri}\n")
+    print(
+        f"In a browser on another computer: open https://{host}:{port} and type {typed_code(info['code'])}\n"
+    )
     print(f"Address {host}:{port}, certificate {fp[:16]}…")
     if bt:
         print(

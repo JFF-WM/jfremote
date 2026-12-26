@@ -57,6 +57,7 @@ import jfremote_security as security
 import jff_theme
 import phone_screen
 import virtual_touch
+import web_screen
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from stream_rate import SAMPLE_S, PhoneSocket, RateControl
 from virtual_input import VirtualInput
@@ -1397,10 +1398,54 @@ async def pair():
     """A phone trades the one-time code from the QR for its own token (see jfremote_security.handle_pair)."""
     if not ip_in_allowed_range(request.remote_addr):
         return jsonify({"error": "not allowed from this network"}), 403
+    payload = await request.get_json(silent=True)
+    browser = isinstance(payload, dict) and payload.get("browser") is True
+    if browser and not security.same_origin(request.headers):
+        return jsonify({"error": "asked by another page"}), 403
     status, body = security.handle_pair(
-        devices, attempts, request.remote_addr, await request.get_json(silent=True)
+        devices, attempts, request.remote_addr, payload
     )
-    return jsonify(body), status
+    if not browser:
+        return jsonify(body), status
+    token = body.pop("token", None)  # not for the page's scripts
+    response = jsonify(body)
+    response.status_code = status
+    if token:
+        response.set_cookie(
+            security.COOKIE,
+            token,
+            max_age=security.COOKIE_SECONDS,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="Strict",
+        )
+    return response
+
+
+@app.route("/")
+async def web_page():
+    """The page for browsers (see web_screen)."""
+    response = await send_file(Path(app.root_path) / "static/web/index.html")
+    response.headers.update(web_screen.HEADERS)
+    return response
+
+
+@app.route("/web/session")
+async def web_session():
+    """Whether this browser is paired. Not a failed attempt when it is not: every visit asks."""
+    token = security.cookie_token(request.headers)
+    device = devices.find_by_token(token) if token else None
+    if device is None:
+        return jsonify({"paired": False})
+    return jsonify(
+        {
+            "paired": True,
+            "name": device["name"],
+            "control": security.allows(device["permissions"], security.CONTROL),
+            "menu": security.menu_allowed(device),
+        }
+    )
 
 
 @app.route("/scripts")
@@ -2619,6 +2664,20 @@ async def game_stream(view_id):
             loop.run_in_executor(None, phone_screens.release, device["id"])
 
 
+async def entered_play(enter):
+    """The play that `enter` starts. A phone that is gone before it did leaves it again."""
+    loop = asyncio.get_running_loop()
+    entering = loop.run_in_executor(None, enter)
+    try:
+        return await asyncio.shield(entering)
+    except asyncio.CancelledError:
+        entering.add_done_callback(
+            lambda done: done.exception()
+            or loop.run_in_executor(None, game_plays.release, done.result())
+        )
+        raise
+
+
 @app.websocket("/ws/play/<number>")
 @limit_streams("game")
 async def play_game(number):
@@ -2670,19 +2729,12 @@ async def play_game(number):
             json.dumps(message) if isinstance(message, dict) else message
         )
 
-    entering = loop.run_in_executor(None, enter)
     try:
-        play = await asyncio.shield(entering)
+        play = await entered_play(enter)
     except JffError as e:
         await send({"error": str(e)})
         await websocket.close(code=1011)
         return
-    except asyncio.CancelledError:  # the phone is gone already, the game is not
-        entering.add_done_callback(
-            lambda done: done.exception()
-            or loop.run_in_executor(None, game_plays.release, done.result())
-        )
-        raise
     play.freeze = args.get("freeze") != "0"
     show = game_play.Show(
         game_plays, play, send, open_stream, follow, allowed, play_pool
@@ -2712,6 +2764,130 @@ async def play_game(number):
     finally:
         server_control.unregister_session(sid)
         listener.cancel()
+        loop.run_in_executor(
+            None, game_plays.leave if left else game_plays.release, play
+        )
+
+
+@app.websocket("/ws/screen")
+@limit_streams("game")
+async def browser_screen():
+    """A virtual monitor for a browser, w x h, all of it streamed (see web_screen).
+
+    Query: w, h, scale, fps and bitrate, and game=ID to play one of `/api/games` on it. A browser that
+    comes back finds the windows it left.
+
+    Server -> page: `{"stream": ...}` and the frames of `/ws/game`, `{"window": {id, app_id, title}}`
+    for the window in front (null for none), `{"notice": text}`, `{"ended": true}` when the game was
+    closed, `{"error": why}`. Page -> server: `keyframe`, `leave`, and `open DESKTOP-ID` for an
+    application. The pointer and the keys go over `/ws`.
+    """
+    if not ip_in_allowed_range(websocket.remote_addr):
+        await websocket.close(code=1000)
+        return
+    device = g.device
+    security.notify_watching(device)
+    loop = asyncio.get_running_loop()
+    args = websocket.args
+    width = clamp_int(args.get("w"), GAME_SIZE_MIN, GAME_SIZE_MAX, 1920)
+    height = clamp_int(args.get("h"), GAME_SIZE_MIN, GAME_SIZE_MAX, 1080)
+    scale = clamp_int(args.get("scale"), 100, 300, 100) / 100
+    fps = clamp_int(args.get("fps"), 1, GAME_FPS_MAX, 60)
+    bitrate = clamp_int(args.get("bitrate"), GAME_BITRATE_MIN, GAME_BITRATE_MAX, 15000)
+    number = args.get("game")
+    client = websocket.scope.get("client")
+    address = websocket.remote_addr
+
+    def enter():
+        if not number:
+            desk = game_library.Game(
+                key=f"screen:{device['id']}", name="Screen", store="PC", command=[]
+            )
+            return game_plays.enter(device["id"], desk, width, height, scale)
+        game = installed_games.get(number)
+        if game is None:
+            raise JffError("this game is not installed any more")
+        return game_plays.enter(device["id"], game, width, height)
+
+    def allowed():
+        return security.menu_allowed(
+            devices.get(device["id"])
+        ) and security.session_valid(devices, device["id"], security.CONTROL, address)
+
+    async def send(message):
+        await websocket.send(
+            json.dumps(message) if isinstance(message, dict) else message
+        )
+
+    try:
+        play = await entered_play(enter)
+    except JffError as e:
+        await send({"error": str(e)})
+        await websocket.close(code=1011)
+        return
+    left = False
+    conn = listener = follower = None
+    sid = server_control.register_session(
+        device, "game", address, detail=play.game.name
+    )
+    try:
+        try:
+            conn = await loop.run_in_executor(
+                play_pool,
+                lambda: WindowStreamConn(
+                    0, fps, bitrate, (width, height), output=play.output
+                ),
+            )
+        except JffError as e:
+            await send({"error": str(e)})
+            await websocket.close(code=1011)
+            return
+
+        @copy_current_websocket_context
+        async def listen():
+            nonlocal left
+            while True:
+                word, _, rest = str(await websocket.receive()).partition(" ")
+                if word == "keyframe":
+                    conn.request_keyframe()
+                elif word == "leave":
+                    left = True
+                elif word == "open":
+                    name = rest.removesuffix(".desktop")
+                    if not DESKTOP_ID.match(name):
+                        continue
+                    try:
+                        await loop.run_in_executor(None, game_plays.open, play, name)
+                    except JffError as e:
+                        await send({"notice": f"Not started: {e}"})
+
+        keys_ = ("width", "height", "fps", "encoder", "gpu")
+        await send({"stream": {key: conn.info.get(key) for key in keys_}})
+        listener = asyncio.ensure_future(listen())
+        if conn.info.get("live_bitrate"):
+            follower = asyncio.ensure_future(follow_link(conn, client, bitrate))
+        why = await web_screen.Screen(
+            game_plays,
+            play,
+            send,
+            conn,
+            allowed,
+            lambda app_id: security.is_private(app_id, PRIVATE_APPS),
+            play_pool,
+        ).run()
+        if why == "":
+            left = True
+            await send({"ended": True})
+        elif why:
+            await send({"error": why})
+        await websocket.close(code=1008 if why is None else 1000)
+    finally:
+        server_control.unregister_session(sid)
+        for task in (listener, follower):
+            if task is not None:
+                task.cancel()
+        if conn is not None:
+            conn.close()
         loop.run_in_executor(
             None, game_plays.leave if left else game_plays.release, play
         )
@@ -3262,6 +3438,7 @@ async def handle_client():
     # what this phone asked of the monitors is held until this socket closes
     g.scale_session = uuid.uuid4().hex
     g.touch = virtual_touch.TouchSession()
+    g.held = web_screen.Held(keys)
     sid = server_control.register_session(g.device, "control", websocket.remote_addr)
     try:
         await websocket_session(sid)
@@ -3275,6 +3452,10 @@ async def handle_client():
             if pad_player is g.rumble:
                 pad_player = None
         g.touch.close()  # jff cancels the fingers that were still down
+        try:
+            g.held.release()
+        except Exception as e:
+            print(f"keys: could not let go: {e}")
         with ACTIVE_CLIENTS_LOCK:
             ACTIVE_CLIENTS.pop(sid, None)
         asyncio.create_task(push_clients_to_jfshell())
@@ -3380,6 +3561,9 @@ async def websocket_session(session_id):
                 and '"set_clipboard"' not in message
                 and '"type_text"' not in message
                 and '"press_key"' not in message
+                and '"key_event"' not in message
+                and '"screen_pointer"' not in message
+                and '"screen_button"' not in message
                 and '"upload_file"' not in message
             ):
                 print(f"Received message: {message}")
@@ -3579,6 +3763,37 @@ async def websocket_session(session_id):
                         await websocket.send(
                             json.dumps({"error": f"Failed to move cursor: {str(e)}"})
                         )
+                    continue
+
+                # The browser page: the pointer on its virtual monitor, args are [fx, fy] from 0 to 1
+                if command == "screen_pointer":
+                    area = game_plays.area(device["id"])
+                    fx, fy = args
+                    if area and math.isfinite(fx) and math.isfinite(fy):
+                        x, y, w, h = area
+                        mover.move(
+                            x + min(1.0, max(0.0, fx)) * (w - 1),
+                            y + min(1.0, max(0.0, fy)) * (h - 1),
+                        )
+                    continue
+
+                # Its mouse buttons and keys, held and let go: args are [button or code, down]
+                if command in ("screen_button", "key_event"):
+                    try:
+                        what, down = args
+                        if command == "key_event":
+                            g.held.key(what, bool(down))
+                        else:
+                            await mover.settle()  # it lands where the pointer was sent
+                            g.held.button(what, bool(down))
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Failed to press: {str(e)}"})
+                        )
+                    continue
+
+                if command == "release_keys":
+                    g.held.release()
                     continue
 
                 # View mode: hold the left button while the finger is down on the window, for
