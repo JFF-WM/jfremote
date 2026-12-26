@@ -51,6 +51,7 @@ import jfremote_audio as window_audio
 import jfremote_bluetooth as bluetooth
 import jfremote_notifications as phone_notifications
 import game_library
+import game_play
 import notes_sync
 import jfremote_security as security
 import jff_theme
@@ -100,6 +101,7 @@ async def recover_hidden_layers():
 async def recover_phone_screens():
     # a window an earlier run left on a phone's screen comes back
     await asyncio.get_running_loop().run_in_executor(None, phone_screens.start)
+    await asyncio.get_running_loop().run_in_executor(None, game_plays.start)
 
 
 @app.before_serving
@@ -133,6 +135,7 @@ async def save_device_state():
     scales.shutdown()
     layers.shutdown()
     phone_screens.shutdown()
+    game_plays.shutdown()
 
 
 local_network_range = ""
@@ -554,6 +557,8 @@ def window_allowed_for_device(view, device):
         return True
     if phone_screens.owns(device["id"], view.get("id")):
         return True  # it came from an allowed one
+    if game_plays.owns(device["id"], view.get("id")):
+        return True  # the phone started it
     live_device = devices.get(device["id"]) or device
     return security.output_allowed(live_device, view.get("output"))
 
@@ -1479,10 +1484,18 @@ installed_games = game_library.GameLibrary(apps=Gio.AppInfo.get_all)
 @app.route("/api/games")
 async def api_games():
     """Every installed game as JSON: id, name, store, cover (a path here, an https URL or null), icon
-    (a path here or null, of an application), last_played (seconds since 1970, 0 for not known) and minutes played."""
-    loop = asyncio.get_running_loop()
-    games = await loop.run_in_executor(None, installed_games.games)
-    return jsonify([game.to_json() for game in games])
+    (a path here or null, of an application), last_played (seconds since 1970, 0 for not known), minutes
+    played, and running (it has a window now)."""
+
+    def read():
+        games = installed_games.games()
+        try:
+            running = game_plays.running_games(games)
+        except JffError:
+            running = ()
+        return [{**game.to_json(), "running": game.id in running} for game in games]
+
+    return jsonify(await asyncio.get_running_loop().run_in_executor(None, read))
 
 
 @app.route("/api/games/<number>/cover")
@@ -1767,6 +1780,8 @@ scales = OutputScales(
 phone_screens = phone_screen.PhoneScreens(
     jff, security.state_dir() / "phone_screens.json"
 )
+
+game_plays = game_play.GamePlays(jff, security.state_dir() / "game_plays.json")
 
 
 # --- panels: the phone can ask for them to be hidden while it is connected --------------------------
@@ -2391,6 +2406,8 @@ GAME_BITRATE_MIN, GAME_BITRATE_MAX = 500, 50000
 GAME_CODECS = ("auto", "vaapi", "x264")
 # a blocked read per running stream: its own threads, so a game cannot starve the thumbnails
 game_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-game")
+# a phone that plays a game: its frames, and looks at the windows meanwhile
+play_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="jfremote-play")
 # the phone cast: one thread reads jff's lines, one writes the phone's frames
 mirror_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-mirror")
 MIRROR_MAX_MESSAGE = (
@@ -2600,6 +2617,104 @@ async def game_stream(view_id):
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
         if phone_scale is not None:
             loop.run_in_executor(None, phone_screens.release, device["id"])
+
+
+@app.websocket("/ws/play/<number>")
+@limit_streams("game")
+async def play_game(number):
+    """Starts a game of `/api/games` on a monitor of its own, w x h, and streams its window in front.
+
+    Query: w, h, fps, bitrate and codec as `/ws/game` has them, freeze=0 to let the game run on when
+    the phone leaves. A phone that comes back gets the game it left.
+
+    Server -> app: `{"waiting": name}` while there is no window, `{"window": {id, app_id, title}}`
+    with `{"stream": ...}` and the frames of `/ws/game` for each window that comes to the front (a
+    launcher, then the game), `{"ended": true}` when the game was closed, or `{"error": why}`.
+    App -> server: `keyframe`, and `leave` when the person is done.
+    """
+    if not ip_in_allowed_range(websocket.remote_addr):
+        await websocket.close(code=1000)
+        return
+    device = g.device
+    security.notify_watching(device)
+    loop = asyncio.get_running_loop()
+    args = websocket.args
+    width = clamp_int(args.get("w"), GAME_SIZE_MIN, GAME_SIZE_MAX, 1920)
+    height = clamp_int(args.get("h"), GAME_SIZE_MIN, GAME_SIZE_MAX, 1080)
+    fps = clamp_int(args.get("fps"), 1, GAME_FPS_MAX, 60)
+    bitrate = clamp_int(args.get("bitrate"), GAME_BITRATE_MIN, GAME_BITRATE_MAX, 8000)
+    codec = args.get("codec") if args.get("codec") in GAME_CODECS else "auto"
+    client = websocket.scope.get("client")
+    address = websocket.remote_addr
+
+    def enter():
+        game = installed_games.get(number)
+        if game is None:
+            raise JffError("this game is not installed any more")
+        return game_plays.enter(device["id"], game, width, height)
+
+    def open_stream(view_id):
+        return open_game_stream(view_id, width, height, fps, bitrate, codec, device)
+
+    def allowed():
+        return security.menu_allowed(
+            devices.get(device["id"])
+        ) and security.session_valid(devices, device["id"], security.CONTROL, address)
+
+    async def follow(conn):
+        if conn.info.get("live_bitrate"):
+            await follow_link(conn, client, bitrate)
+
+    async def send(message):
+        await websocket.send(
+            json.dumps(message) if isinstance(message, dict) else message
+        )
+
+    entering = loop.run_in_executor(None, enter)
+    try:
+        play = await asyncio.shield(entering)
+    except JffError as e:
+        await send({"error": str(e)})
+        await websocket.close(code=1011)
+        return
+    except asyncio.CancelledError:  # the phone is gone already, the game is not
+        entering.add_done_callback(
+            lambda done: done.exception()
+            or loop.run_in_executor(None, game_plays.release, done.result())
+        )
+        raise
+    play.freeze = args.get("freeze") != "0"
+    show = game_play.Show(
+        game_plays, play, send, open_stream, follow, allowed, play_pool
+    )
+    left = False
+
+    @copy_current_websocket_context
+    async def listen():
+        nonlocal left
+        while True:
+            word = await websocket.receive()
+            if word == "keyframe":
+                show.request_keyframe()
+            elif word == "leave":
+                left = True
+
+    listener = asyncio.ensure_future(listen())
+    sid = server_control.register_session(
+        device, "game", address, detail=play.game.name
+    )
+    try:
+        why = await show.run()
+        left = True
+        if why is not None:
+            await send({"error": why} if why else {"ended": True})
+        await websocket.close(code=1008 if why is None else 1000)
+    finally:
+        server_control.unregister_session(sid)
+        listener.cancel()
+        loop.run_in_executor(
+            None, game_plays.leave if left else game_plays.release, play
+        )
 
 
 @app.websocket("/ws/mirror")

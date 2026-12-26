@@ -1,0 +1,280 @@
+"""Tests: a game on the phone's own monitor (game_play), against a small fake jff."""
+
+import asyncio
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import game_play as gp  # noqa: E402
+import jfremote_security as security  # noqa: E402
+from game_library import Game  # noqa: E402
+from jff_ipc import JffError  # noqa: E402
+
+
+class FakeJff:
+    def __init__(self):
+        self.views, self.log, self.monitors, self.made, self.old = [], [], ["DP-1"], 0, False
+
+    def open(self, number, app_id="game", output="TRANSIENT-0", width=1280, height=720):
+        self.views.insert(0, {
+            "id": number, "app_id": app_id, "title": app_id, "output": output, "width": width,
+            "height": height, "minimized": False, "fullscreen": False, "sticky": False,
+            "maximized": False, "frozen": False, "focused": False,
+        })  # fmt: skip
+        self.focus(number)
+
+    def get(self, number):
+        return next(v for v in self.views if v["id"] == number)
+
+    def windows(self):
+        return [dict(v) for v in self.views]
+
+    def outputs(self):
+        return [
+            {"name": n, "x": 1920 * i, "y": 0, "width": 1920, "height": 1080}
+            for i, n in enumerate(self.monitors)
+        ]
+
+    def cursor_position(self):
+        return (1930, 5)
+
+    def focus(self, number):
+        for view in self.views:
+            view["focused"] = view["id"] == number
+        self.get(number)["frozen"] = False
+
+    def unminimize(self, number):
+        self.get(number)["minimized"] = False
+
+    def toggle_freeze(self, number):
+        self.log.append(f"freeze {number}")
+        self.get(number)["frozen"] = True
+
+    def request(self, line):
+        self.log.append(line)
+        word, *args = line.split()
+        if line.startswith("output create"):
+            self.monitors.append(f"TRANSIENT-{self.made}")
+            self.made += 1
+            return {"output": self.monitors[-1]}
+        if line.startswith("output remove"):
+            self.monitors.remove(args[1])
+            for view in self.views:
+                if view["output"] == args[1]:
+                    view["output"] = "DP-1"
+        if word == "open-on" and self.old:
+            raise JffError(f'"{args[0]}" is not a window id')
+        if word == "move-to-monitor":
+            self.get(int(args[1]))["output"] = args[0]
+        if word in ("sticky", "unsticky"):
+            self.get(int(args[0]))["sticky"] = word == "sticky"
+        if word in ("fullscreen", "minimize"):
+            self.get(int(args[0]))[{"minimize": "minimized"}.get(word, word)] = True
+        return {"ok": True}
+
+
+def game(key="a", command=("run", "it now"), **more):
+    return Game(key=key, name=key.upper(), store="PC", command=list(command), **more)
+
+
+STEAM = ("steam", "steam://rungameid/620")
+
+
+@pytest.fixture
+def world(tmp_path):
+    jff, alive = FakeJff(), set()
+    plays = gp.GamePlays(
+        jff, tmp_path / "plays.json", delay=0.05, alive=lambda marks: bool(alive & set(marks))
+    )
+    return jff, plays, alive
+
+
+def test_starts_marked_on_its_own_monitor(world):
+    jff, plays, _ = world
+    it = game(folder="/games/my game")
+    play = plays.enter("phone", it, 2400, 1081)
+    assert jff.log == [
+        "output create 2400x1080",
+        f"open-on TRANSIENT-0 JFREMOTE_GAME={it.id}",
+        f"spawn-sh cd '/games/my game' && env JFREMOTE_GAME={it.id} run 'it now'",
+    ]
+    assert plays.front(play) is None and not plays.owns("phone", 5)
+    jff.open(5)
+    assert plays.front(play)["id"] == 5
+    assert plays.owns("phone", 5) and not plays.owns("other", 5)
+    assert jff.get(5)["fullscreen"] and jff.get(5)["sticky"]
+
+
+def test_steam_games_are_known_by_steams_own_mark(world):
+    jff, plays, _ = world
+    plays.enter("phone", game(command=STEAM, steam_id=620), 1280, 720)
+    assert "open-on TRANSIENT-0 SteamGameId=620" in jff.log
+
+
+def test_leaving_freezes_and_playing_again_continues(world):
+    jff, plays, _ = world
+    it = game()
+    play = plays.enter("phone", it, 1280, 720)
+    jff.open(4, "launcher")
+    jff.open(5)
+    plays.front(play)
+    plays.leave(play)
+    assert jff.get(5)["frozen"] and jff.get(5)["minimized"] and not jff.get(5)["sticky"]
+    assert jff.get(4)["minimized"] and jff.monitors == ["DP-1"]
+    assert "move-cursor 1930 5" in jff.log and not plays._file.exists()
+    assert plays.running_games([it, game("b")]) == {it.id}
+    jff.log.clear()
+    again = plays.enter("tablet", it, 800, 600)
+    assert not any(line.startswith("spawn-sh") for line in jff.log)
+    assert jff.get(5)["output"] == again.output == "TRANSIENT-1"
+    assert plays.front(again)["id"] == 5 and not jff.get(5)["frozen"]
+
+
+def test_a_blink_of_the_wifi_changes_nothing(world):
+    import time
+
+    jff, plays, _ = world
+    it = game()
+    play = plays.enter("phone", it, 1280, 720)
+    jff.open(5)
+    plays.release(play)
+    assert plays.enter("phone", it, 1280, 720) is play
+    time.sleep(0.15)
+    assert "TRANSIENT-0" in jff.monitors and not jff.get(5)["frozen"]
+    plays.release(play)
+    time.sleep(0.15)
+    assert jff.monitors == ["DP-1"] and jff.get(5)["frozen"]
+
+
+def test_another_game_ends_the_first_and_a_game_has_one_phone(world):
+    jff, plays, _ = world
+    plays.enter("phone", game(), 1280, 720)
+    with pytest.raises(JffError):
+        plays.enter("tablet", game(), 1280, 720)
+    plays.enter("phone", game("b"), 1280, 720)
+    assert jff.monitors == ["DP-1", "TRANSIENT-1"]
+
+
+def test_an_older_jff_leaves_no_monitor_behind(world):
+    jff, plays, _ = world
+    jff.old = True
+    with pytest.raises(JffError, match="newer jff"):
+        plays.enter("phone", game(), 1280, 720)
+    assert jff.monitors == ["DP-1"]
+
+
+def test_monitors_of_a_killed_server_go(world):
+    jff, plays, _ = world
+    plays.enter("phone", game(), 1280, 720)
+    gp.GamePlays(jff, plays._file).start()
+    assert jff.monitors == ["DP-1"] and not plays._file.exists()
+
+
+def test_steam_itself_does_not_keep_a_game_going(world):
+    jff, plays, alive = world
+    it = game(command=STEAM, steam_id=620)
+    play = plays.enter("phone", it, 1280, 720)
+    alive |= {play.marks[0]}
+    jff.open(3, "steam")
+    assert plays.front(play)["id"] == 3
+    alive |= {"SteamGameId=620"}
+    play.looked = 0
+    assert plays.front(play) is None  # the game is coming, not Steam's own window
+    jff.open(4, "steam_app_620")
+    assert plays.front(play)["id"] == 4
+    alive -= {"SteamGameId=620"}
+    jff.views = [v for v in jff.views if v["id"] == 3]
+    play.looked = 0
+    assert plays.over(play) is None
+    play.alive -= gp.QUIET_S + 1
+    assert plays.over(play) == ""
+    assert not gp.SHARED.match("steam_app_620") and gp.SHARED.match("steam")
+
+
+def test_a_game_that_never_shows_up(world):
+    _, plays, alive = world
+    play = plays.enter("phone", game(), 1280, 720)
+    assert plays.over(play) is None
+    play.alive -= gp.OPEN_S + 1
+    assert plays.over(play) == "A did not start"
+    alive |= set(play.marks)
+    play.looked = 0
+    assert plays.over(play) is None
+    play.shown -= gp.START_S + 1
+    assert plays.over(play) == "A opened no window"
+
+
+def test_running_reads_the_environment(tmp_path):
+    (tmp_path / "12").mkdir()
+    (tmp_path / "12" / "environ").write_bytes(b"A=1\0JFREMOTE_GAME=ab\0")
+    (tmp_path / "13").mkdir()
+    assert gp.running(["JFREMOTE_GAME=ab"], tmp_path)
+    assert not gp.running(["JFREMOTE_GAME=a"], tmp_path)
+
+
+class FakeConn:
+    def __init__(self, view_id):
+        import queue
+
+        self.info, self.frames = {"width": view_id}, queue.Queue()
+        self.frames.put((b"frame%d" % view_id, 1))
+
+    def read_frame(self):
+        frame = self.frames.get()
+        if frame is None:
+            raise OSError
+        return frame
+
+    def close(self):
+        self.frames.put(None)
+
+
+def test_the_phone_sees_the_window_in_front(world, monkeypatch):
+    jff, plays, _ = world
+    monkeypatch.setattr(gp, "LOOK_S", 0.01)
+    play = plays.enter("phone", game(), 1280, 720)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def follow(_):
+        pass
+
+    async def until(what):
+        for _ in range(500):
+            if what in sent:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"no {what}: {sent}")
+
+    async def go():
+        with ThreadPoolExecutor(4) as pool:
+            show = gp.Show(plays, play, send, FakeConn, follow, lambda: True, pool)
+            run = asyncio.ensure_future(show.run())
+            await until({"waiting": "A"})
+            jff.open(1, "launcher")
+            await until(b"frame1")
+            jff.open(2)
+            await until(b"frame2")
+            jff.views.clear()
+            play.alive -= 100
+            why = await asyncio.wait_for(run, 5)
+            show = gp.Show(plays, play, send, FakeConn, follow, lambda: False, pool)
+            return why, await asyncio.wait_for(show.run(), 5)
+
+    why, refused = asyncio.run(go())
+    assert why == "" and refused is None
+    shown = [m["window"]["id"] for m in sent if isinstance(m, dict) and "window" in m]
+    assert shown == [1, 2]
+    json.dumps([m for m in sent if isinstance(m, dict)])
+
+
+def test_playing_needs_the_menu():
+    assert security.needs_menu("/ws/play/abc")
+    assert not security.needs_menu("/ws/player")

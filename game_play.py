@@ -1,0 +1,439 @@
+"""Plays a game of the library on a monitor of its own, as big as the phone's screen.
+
+The game is started with a mark in its environment, and jff opens every window of the programs that
+have it on that monitor (`open-on`): the launcher first, then the game. The phone sees the window in
+front. A phone that leaves finds the game again: until then it is minimized on the PC, and frozen.
+"""
+
+import asyncio
+import json
+import os
+import re
+import shlex
+import threading
+import time
+from pathlib import Path
+
+from jff_ipc import JffError
+
+MARK = "JFREMOTE_GAME"
+SIDE_MIN, SIDE_MAX = 320, 3840
+LOOK_S = 0.25  # between two looks at the windows
+QUIET_S = 6.0  # no window and no process for this long: the game is over
+OPEN_S = 60.0  # the same before its first window: Steam syncs the saves first
+START_S = 240.0  # processes, but no window
+FREEZE_TRIES = 5  # an X11 window can be frozen once the X server knows it has the keyboard
+
+# freezing one of these would stop more than the game
+SHARED = re.compile(r"^(steam(webhelper)?$|heroic|net\.lutris|lutris|com\.usebottles)", re.I)
+
+
+class Play:
+    """One game on one phone's monitor."""
+
+    def __init__(self, phone, game, size):
+        self.phone, self.game, self.size = phone, game, size
+        self.output = None
+        self.users = 1
+        self.windows = set()  # every window that was on the monitor
+        self.arranged = set()
+        self.pointer = None
+        self.alive = self.shown = time.monotonic()  # last seen: a process, a window
+        self.looked = 0.0
+        self.own = False  # the game's own process was there, not only its launcher's
+        self.freeze = True
+
+    @property
+    def marks(self):
+        marks = [f"{MARK}={self.game.id}"]
+        link = next((part for part in self.game.command if "steam://rungameid/" in part), None)
+        if link:  # a Steam that runs already starts the game itself, with this
+            marks.append(f"SteamGameId={link.rsplit('/', 1)[1]}")
+        return marks
+
+
+def running(marks, proc=Path("/proc")):
+    """Whether a process has one of `marks` in its environment."""
+    wanted = {mark.encode() for mark in marks}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if not wanted.isdisjoint((entry / "environ").read_bytes().split(b"\0")):
+                return True
+        except OSError:
+            continue  # somebody else's, or gone
+    return False
+
+
+class GamePlays:
+    """One game per phone. Every method blocks: run it in a thread."""
+
+    def __init__(self, jff, state_file, delay=4.0, alive=running):
+        self._jff = jff
+        self._file = state_file
+        self._delay = delay
+        self._alive = alive
+        self._lock = threading.RLock()
+        self._plays = {}  # phone -> Play
+        self._timers = {}
+        self._left = {}  # game id -> its windows, after the phone left
+
+    def start(self):
+        """Take away the monitors an earlier run left."""
+        try:
+            left = json.loads(self._file.read_text())
+        except (OSError, ValueError):
+            return
+        for output in left if isinstance(left, list) else []:
+            self._try(f"output remove {output}")
+        self._file.unlink(missing_ok=True)
+
+    def owns(self, phone, view_id):
+        play = self._plays.get(phone)
+        return play is not None and view_id in play.windows
+
+    def running_games(self, games):
+        """The ids of the `games` that have a window."""
+        views = self._jff.windows()
+        with self._lock:
+            return {game.id for game in games if self._known(game, views)}
+
+    def enter(self, phone, game, width, height):
+        """The phone wants to play: starts the game, or brings back the one it left."""
+        size = tuple(max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
+        with self._lock:
+            self._cancel(phone)
+            play = self._plays.get(phone)
+            if play is not None:
+                here = any(o.get("name") == play.output for o in self._jff.outputs())
+                if play.game.id == game.id and play.size == size and here:
+                    play.users += 1
+                    return play
+                self._leave(play)
+            if any(other.game.id == game.id for other in self._plays.values()):
+                raise JffError("this game is on another phone")
+            play = Play(phone, game, size)
+            play.pointer = self._pointer()
+            play.output = self._jff.request(f"output create {size[0]}x{size[1]}")["output"]
+            self._plays[phone] = play
+            self._save()
+            try:
+                for mark in play.marks:
+                    self._jff.request(f"open-on {play.output} {mark}")
+                views = self._known(game, self._jff.windows())
+                for view in reversed(views):  # the one in front last
+                    self._bring(play, view)
+                if not views:
+                    self._launch(play)
+            except JffError as err:
+                self._leave(play)
+                if "not a window id" in str(err):  # how an older jff refuses `open-on`
+                    raise JffError("this needs a newer jff (open-on)") from err
+                raise
+            return play
+
+    def release(self, play):
+        """The phone stopped watching. The game waits a little, the wifi may only have blinked."""
+        with self._lock:
+            if self._plays.get(play.phone) is not play:
+                return
+            play.users = max(0, play.users - 1)
+            if play.users:
+                return
+            self._cancel(play.phone)
+            timer = threading.Timer(self._delay, self._settle, (play,))
+            timer.daemon = True
+            self._timers[play.phone] = timer
+            timer.start()
+
+    def leave(self, play):
+        """The person is done."""
+        with self._lock:
+            if self._plays.get(play.phone) is play:
+                self._cancel(play.phone)
+                self._leave(play)
+
+    def shutdown(self):
+        with self._lock:
+            for play in list(self._plays.values()):
+                self._cancel(play.phone)
+                self._leave(play)
+
+    def front(self, play):
+        """The window to show, None when the game has none now."""
+        self._look(play)
+        # a Steam that was started here has its own window, no use once the game runs
+        after = play.own and len(play.marks) > 1
+        views = [
+            view
+            for view in self._jff.windows()
+            if view.get("output") == play.output
+            and not (after and SHARED.match(view.get("app_id") or ""))
+            and not view.get("minimized")
+            and view.get("width", 0) >= 64
+            and view.get("height", 0) >= 64
+        ]
+        for view in views:
+            if view["id"] not in play.arranged:
+                self._arrange(play, view)
+        if views:
+            play.alive = play.shown = time.monotonic()
+        # jff lists the window used last first
+        return next((view for view in views if view.get("focused")), views[0] if views else None)
+
+    def over(self, play):
+        """Why there will be no window any more, None while there may be one."""
+        self._look(play)
+        now = time.monotonic()
+        started = play.own or play.windows
+        if now - play.alive > (QUIET_S if started else OPEN_S):
+            return "" if started else f"{play.game.name} did not start"
+        if now - play.shown > START_S:
+            return f"{play.game.name} opened no window"
+        return None
+
+    def _look(self, play):
+        now = time.monotonic()
+        if now - play.looked < 1.0:
+            return
+        play.looked = now
+        if self._alive(play.marks[-1:]):
+            play.own = True
+            play.alive = now
+        elif not play.own and self._alive(play.marks):
+            play.alive = now
+
+    # --- the steps -----------------------------------------------------------------------------
+
+    def _known(self, game, views):
+        """The windows of a game that runs already, the one in front first."""
+        ids = self._left.get(game.id, ())
+        name = f"steam_app_{game.steam_id}" if game.steam_id else None
+        found = [v for v in views if v["id"] in ids or (name and v.get("app_id") == name)]
+        if not found:
+            self._left.pop(game.id, None)
+        return found
+
+    def _launch(self, play):
+        game = play.game
+        line = shlex.join(["env", f"{MARK}={game.id}", *game.command])
+        if game.folder:
+            line = f"cd {shlex.quote(game.folder)} && {line}"
+        self._jff.request(f"spawn-sh {line}")
+
+    def _bring(self, play, view):
+        number = view["id"]
+        if view.get("minimized"):
+            self._jff.unminimize(number)
+        self._jff.focus(number)  # also thaws it
+        self._jff.request(f"move-to-monitor {play.output} {number}")
+
+    def _arrange(self, play, view):
+        """A window that is new on the monitor."""
+        number = view["id"]
+        play.windows.add(number)
+        play.arranged.add(number)
+        width, height = play.size
+        big = view["width"] * view["height"] >= width * height * 0.3
+        if not view.get("fullscreen") and (view.get("maximized") or big):
+            self._try(f"fullscreen {number}")
+        # or it would go out of sight when somebody at the PC changes workspace
+        if not view.get("sticky"):
+            self._try(f"sticky {number}")
+
+    def _leave(self, play):
+        self._plays.pop(play.phone, None)
+        pointer = self._pointer()
+        try:
+            views = [v for v in self._jff.windows() if v.get("output") == play.output]
+        except JffError as err:
+            print(f"play: {err}")
+            views = []
+        front = next((v for v in views if v.get("focused")), views[0] if views else None)
+        if front and play.freeze and not SHARED.match(front.get("app_id") or ""):
+            self._freeze(front)
+        for view in views:
+            self._try(f"unsticky {view['id']}")
+            if not view.get("minimized"):
+                self._try(f"minimize {view['id']}")
+        if views:
+            self._left[play.game.id] = {view["id"] for view in views}
+        inside = self._inside(pointer, play.output)
+        self._try(f"output remove {play.output}")
+        self._save()
+        if inside and play.pointer is not None:
+            self._try(f"move-cursor {round(play.pointer[0])} {round(play.pointer[1])}")
+
+    def _freeze(self, view):
+        for _ in range(FREEZE_TRIES):
+            try:
+                if not view.get("focused"):
+                    self._jff.focus(view["id"])
+                self._jff.toggle_freeze(view["id"])
+                return
+            except JffError as err:
+                problem = err
+                time.sleep(0.1)
+        print(f"play: not frozen: {problem}")
+
+    def _settle(self, play):
+        with self._lock:
+            if self._plays.get(play.phone) is play and not play.users:
+                self._timers.pop(play.phone, None)
+                self._leave(play)
+
+    def _cancel(self, phone):
+        timer = self._timers.pop(phone, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _try(self, line):
+        try:
+            return self._jff.request(line)
+        except JffError as err:
+            print(f"play: {line}: {err}")
+            return None
+
+    def _pointer(self):
+        try:
+            return self._jff.cursor_position()
+        except JffError:
+            return None
+
+    def _inside(self, at, output):
+        try:
+            area = next(o for o in self._jff.outputs() if o.get("name") == output)
+            dx, dy = at[0] - area["x"], at[1] - area["y"]
+            return 0 <= dx <= area["width"] and 0 <= dy <= area["height"]
+        except (JffError, StopIteration, KeyError, TypeError):
+            return False
+
+    def _save(self):
+        try:
+            if not self._plays:
+                self._file.unlink(missing_ok=True)
+                return
+            tmp = self._file.with_suffix(".tmp")
+            tmp.write_text(json.dumps([play.output for play in self._plays.values()]))
+            os.chmod(tmp, 0o600)
+            tmp.replace(self._file)
+        except OSError as err:
+            print(f"play: could not write {self._file}: {err}")
+
+
+class Show:
+    """Sends a phone the window of its game that is in front, and the next one when that changes.
+
+    `send` takes a dict or the bytes of a frame, `open_stream(view_id)` gives a `WindowStreamConn`,
+    `follow(conn)` keeps its bitrate at what the link takes, `allowed()` says whether the phone may
+    still watch. What blocks runs in `pool`.
+    """
+
+    def __init__(self, plays, play, send, open_stream, follow, allowed, pool):
+        self._plays, self._play, self._send = plays, play, send
+        self._open, self._follow, self._allowed, self._pool = open_stream, follow, allowed, pool
+        self._conn = None
+        self._wanted = None  # the window to show
+        self._shown = None
+        self._ended = None
+        self._changed = asyncio.Event()
+
+    def request_keyframe(self):
+        if self._conn is not None:
+            self._conn.request_keyframe()
+
+    async def run(self):
+        """Until the game is over (why, "" when it was closed) or the phone may not watch (None)."""
+        watcher = asyncio.ensure_future(self._watch())
+        await self._send({"waiting": self._play.game.name})
+        try:
+            while True:
+                while self._wanted is None and self._ended is None:
+                    self._changed.clear()
+                    await self._changed.wait()
+                if self._ended is not None:
+                    return self._ended[0]
+                await self._stream(self._wanted)
+        finally:
+            watcher.cancel()
+            self._close()
+
+    def _close(self):
+        if self._conn is not None:
+            self._conn.close()  # also wakes a blocked read
+
+    async def _blocking(self, call, *args):
+        return await asyncio.get_running_loop().run_in_executor(self._pool, call, *args)
+
+    async def _watch(self):
+        candidate, checked = None, 0.0
+        while self._ended is None:
+            view, over = None, None
+            try:
+                if time.monotonic() - checked > 1.0:
+                    checked = time.monotonic()
+                    if not await self._blocking(self._allowed):
+                        self._end(None)
+                        return
+                view = await self._blocking(self._plays.front, self._play)
+                if view is None:
+                    over = await self._blocking(self._plays.over, self._play)
+            except JffError as err:
+                over = f"jff does not answer: {err}"
+            if over is not None:
+                self._end(over)
+                return
+            number = view and view["id"]
+            if self._shown is None:
+                self._wanted = view
+            elif number not in (None, self._shown) and number == candidate:
+                self._wanted = view  # in front for two looks, not only passing
+                self._close()
+            candidate = number
+            self._changed.set()
+            await asyncio.sleep(LOOK_S)
+
+    def _end(self, why):
+        self._ended = (why,)
+        self._close()
+        self._changed.set()
+
+    async def _stream(self, view):
+        try:
+            conn = await self._blocking(self._open, view["id"])
+        except JffError as err:
+            print(f"play: {err}")  # it closed just now, or has no picture yet
+            await asyncio.sleep(LOOK_S)
+            self._wanted = None
+            return
+        self._conn, self._shown = conn, view["id"]
+        follower = asyncio.ensure_future(self._follow(conn))
+        try:
+            await self._send(
+                {
+                    "window": {
+                        "id": view["id"],
+                        "app_id": view.get("app_id"),
+                        "title": view.get("title"),
+                    }
+                }
+            )
+            keys = ("width", "height", "fps", "encoder", "gpu")
+            await self._send({"stream": {key: conn.info.get(key) for key in keys}})
+            while True:
+                try:
+                    frame, flags = await self._blocking(conn.read_frame)
+                except OSError:
+                    break
+                if flags & 2:
+                    break
+                await self._send(frame)
+        finally:
+            follower.cancel()
+            self._conn, self._shown = None, None
+            if self._wanted and self._wanted["id"] == view["id"]:
+                self._wanted = None
+            conn.close()
+        if self._ended is None and self._wanted is None:
+            await self._send({"waiting": self._play.game.name})
