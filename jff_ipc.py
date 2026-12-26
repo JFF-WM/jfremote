@@ -253,6 +253,13 @@ class WindowStreamConn:
         except (OSError, AttributeError):
             pass  # the stream is over, read_frame tells
 
+    def set_bitrate(self, kbps):
+        """Encode at `kbps` from the next frame on, when `info` has `live_bitrate`."""
+        try:
+            self._conn.sendall(f"bitrate {int(kbps)}\n".encode())
+        except (OSError, AttributeError):
+            pass
+
     def close(self):
         if self._conn is None:  # the connection was refused before it existed
             return

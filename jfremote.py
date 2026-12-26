@@ -56,6 +56,7 @@ import jff_theme
 import phone_screen
 import virtual_touch
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
+from stream_rate import SAMPLE_S, PhoneSocket, RateControl
 from virtual_input import VirtualInput
 
 jff = Jff()
@@ -2409,6 +2410,24 @@ def open_game_stream(
         raise
 
 
+async def follow_link(conn, client, kbps):
+    """Keep a game stream's bitrate at what the link to the phone takes, `kbps` at most."""
+    phone = PhoneSocket.find(client)
+    if phone is None:
+        return
+    rate = RateControl(kbps)
+    phone.limit_backlog(kbps)
+    try:
+        while (seen := phone.read()) is not None:
+            wanted = rate.update(time.monotonic(), *seen)
+            if wanted is not None:
+                conn.set_bitrate(wanted)
+                phone.limit_backlog(wanted)
+            await asyncio.sleep(SAMPLE_S)
+    finally:
+        phone.close()
+
+
 def limit_streams(kind):
     """A websocket handler that closes at once when the device has MAX_STREAMS of this kind open."""
 
@@ -2502,6 +2521,11 @@ async def game_stream(view_id):
                 conn.request_keyframe()
 
     listener = asyncio.ensure_future(listen())
+    follower = None
+    if conn.info.get("live_bitrate"):  # an older jff keeps the bitrate it started with
+        follower = asyncio.ensure_future(
+            follow_link(conn, websocket.scope.get("client"), bitrate)
+        )
     sid = server_control.register_session(
         device, "game", websocket.remote_addr, detail=f"window #{view_id}"
     )
@@ -2547,6 +2571,8 @@ async def game_stream(view_id):
     finally:
         server_control.unregister_session(sid)
         listener.cancel()
+        if follower is not None:
+            follower.cancel()
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
         if phone_scale is not None:
             loop.run_in_executor(None, phone_screens.release, device["id"])
