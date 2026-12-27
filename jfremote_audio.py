@@ -3,7 +3,7 @@
 PipeWire (through its PulseAudio layer) keeps a "sink input" for every program that plays sound.
 `parec --monitor-stream=<index>` records one of them, as it plays, without touching the PC's own
 sound or anything else that plays. This module finds the sink inputs that belong to a window and
-turns them into one stream of 16 bit little endian stereo PCM at 48 kHz.
+turns them into one stream of 16 bit little endian PCM at 48 kHz, stereo unless surround is asked for.
 
 Which sink inputs belong to a window:
   1. the window's process (`pid` in jff's window list), or any program started by it. A browser
@@ -41,7 +41,7 @@ import unicodedata
 
 RATE = 48000
 CHANNELS = 2
-FRAME = 2 * CHANNELS  # bytes in one frame: 16 bit per channel
+STEREO = ("front-left", "front-right")
 TICK = 0.01  # how often what has been recorded is sent on
 POLL = 0.5  # how often the sink inputs are looked at
 # A recording that has delivered nothing for this long is not waited for: the others play on.
@@ -49,7 +49,7 @@ POLL = 0.5  # how often the sink inputs are looked at
 STALE = 0.06
 # What one recording may hold: older sound is dropped, so a link that stalls catches up with the
 # window instead of playing everything late
-MAX_BUFFER = RATE * FRAME // 5  # 200 ms
+MAX_BUFFER = RATE // 5  # frames, 200 ms
 
 
 class AudioError(Exception):
@@ -477,8 +477,10 @@ def x11_pids_of_window(window_pid, app_id="", title=""):
 class Tap:
     """One `parec` recording one sink input."""
 
-    def __init__(self, index):
+    def __init__(self, index, channel_map):
         self.index = index
+        self.channel_map = channel_map
+        self.frame = 2 * len(channel_map)  # bytes of a frame: 16 bit per channel
         self.buf = bytearray()
         self.proc = None
         self.task = None
@@ -491,7 +493,8 @@ class Tap:
             f"--monitor-stream={self.index}",
             "--format=s16le",
             f"--rate={RATE}",
-            f"--channels={CHANNELS}",
+            f"--channels={len(self.channel_map)}",
+            f"--channel-map={','.join(self.channel_map)}",
             "--latency-msec=20",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -506,19 +509,19 @@ class Tap:
                     break  # the program stopped playing, or parec went away
                 self.buf += data
                 self.last_data = time.monotonic()
-                if len(self.buf) > MAX_BUFFER:
+                if self.frames() > MAX_BUFFER:
                     # whole frames only, or left and right would swap
-                    del self.buf[: (len(self.buf) - MAX_BUFFER) // FRAME * FRAME]
+                    del self.buf[: (self.frames() - MAX_BUFFER) * self.frame]
         finally:
             self.dead = True
 
     def frames(self):
         """How many whole frames are waiting."""
-        return len(self.buf) // FRAME
+        return len(self.buf) // self.frame
 
     def take(self, frames):
         """The first `frames` frames that were recorded (at most what is there)."""
-        n = min(frames, self.frames()) * FRAME
+        n = min(frames, self.frames()) * self.frame
         if not n:
             return b""
         data = bytes(self.buf[:n])
@@ -558,7 +561,10 @@ def mix(chunks):
 class WindowAudio:
     """The sound of a window: `start()`, then `take()` every few milliseconds, then `close()`."""
 
-    def __init__(self, window_pid, app_id="", title=""):
+    def __init__(self, window_pid, app_id="", title="", channel_map=STEREO, sink=None):
+        self.channel_map = channel_map
+        self.sink = sink  # the index of the output it is brought to
+        self._brought = set()
         self.window_pid = window_pid
         self.app_id = app_id
         self.title = title
@@ -588,20 +594,41 @@ class WindowAudio:
 
     async def _follow(self):
         while True:
-            wanted = set(
-                matching(await list_sink_inputs(), await self._pids(), self.app_id)
-            )
+            inputs = await list_sink_inputs()
+            wanted = set(matching(inputs, await self._pids(), self.app_id))
+            if self.sink is not None:
+                await self._bring(s for s in inputs if s["index"] in wanted)
             for index in list(self.taps):
                 if index not in wanted or self.taps[index].dead:
                     self.taps.pop(index).stop()
             for index in wanted - set(self.taps):
-                tap = Tap(index)
+                tap = Tap(index, self.channel_map)
                 try:
                     await tap.start()
                 except OSError:
                     continue
                 self.taps[index] = tap
             await asyncio.sleep(POLL)
+
+    async def _bring(self, inputs):
+        """What the window plays elsewhere (a program that chose before the phone came) goes to `sink`."""
+        for sink_input in inputs:
+            index = sink_input["index"]
+            if sink_input.get("sink") == self.sink or index in self._brought:
+                continue
+            self._brought.add(index)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "pactl",
+                    "move-sink-input",
+                    str(index),
+                    str(self.sink),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc.wait()
+            except OSError:
+                pass
 
     def take(self):
         """The sound of the window since the last call (empty while nothing plays), mixed.
@@ -672,7 +699,7 @@ async def _try(window_pid, app_id, title=""):
             total += len(audio.take())
             await asyncio.sleep(TICK)
         audio.close()
-        print(f"recorded {total / (RATE * FRAME):.1f} s of sound in 5 s")
+        print(f"recorded {total / (RATE * 2 * CHANNELS):.1f} s of sound in 5 s")
 
 
 if __name__ == "__main__":

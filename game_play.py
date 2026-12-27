@@ -35,10 +35,12 @@ SHARED = re.compile(r"^(steam(webhelper)?$|heroic|net\.lutris|lutris|com\.usebot
 class Play:
     """One game on one phone's monitor."""
 
-    def __init__(self, phone, game, size, scale=1, hdr=0, fps=60):
+    def __init__(self, phone, game, size, scale=1, hdr=0, fps=60, sound=2):
         self.phone, self.game, self.size, self.scale = phone, game, size, scale
         self.hdr_wanted = hdr  # the peak of the phone's screen in cd/m², 0 for SDR
         self.fps = fps
+        self.sound = sound  # channels
+        self.sink = None  # the name and index of the surround output the game plays on
         self.hdr = False  # jff made an HDR monitor
         self.desk = not game.command  # a monitor for any app, no game
         self.output = None
@@ -88,8 +90,9 @@ def running(marks, proc=Path("/proc")):
 class GamePlays:
     """One game per phone. Every method blocks: run it in a thread."""
 
-    def __init__(self, jff, state_file, delay=4.0, alive=running):
+    def __init__(self, jff, state_file, delay=4.0, alive=running, speakers=None):
         self._jff = jff
+        self._speakers = speakers
         self._file = state_file
         self._delay = delay
         self._alive = alive
@@ -99,7 +102,9 @@ class GamePlays:
         self._left = {}  # game id -> its windows, after the phone left
 
     def start(self):
-        """Take away the monitors an earlier run left."""
+        """Take away the monitors and sound outputs an earlier run left."""
+        if self._speakers:
+            self._speakers.start()
         try:
             left = json.loads(self._file.read_text())
         except (OSError, ValueError):
@@ -112,13 +117,18 @@ class GamePlays:
         play = self._plays.get(phone)
         return play is not None and view_id in play.windows
 
+    def sink(self, phone, view_id):
+        """The index of the output a window's sound belongs on, None for the PC's own."""
+        play = self._plays.get(phone)
+        return play.sink[1] if play and play.sink and view_id in play.windows else None
+
     def running_games(self, games):
         """The ids of the `games` that have a window."""
         views = self._jff.windows()
         with self._lock:
             return {game.id for game in games if self._known(game, views)}
 
-    def enter(self, phone, game, width, height, scale=1, hdr=0, fps=60):
+    def enter(self, phone, game, width, height, scale=1, hdr=0, fps=60, sound=2):
         """The phone wants to play: starts the game, or brings back the one it left."""
         size = tuple(max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
         with self._lock:
@@ -126,8 +136,8 @@ class GamePlays:
             play = self._plays.get(phone)
             if play is not None:
                 here = any(o.get("name") == play.output for o in self._jff.outputs())
-                was = (play.game.id, play.size, play.scale, play.hdr_wanted, play.fps)
-                same = was == (game.id, size, scale, hdr, fps)
+                was = (play.game.id, play.size, play.scale, play.hdr_wanted, play.fps, play.sound)
+                same = was == (game.id, size, scale, hdr, fps, sound)
                 if same and here:
                     play.users += 1
                     return play
@@ -136,11 +146,13 @@ class GamePlays:
                 other.game.id == game.id for other in self._plays.values()
             ):
                 raise JffError("this game is on another phone")
-            play = Play(phone, game, size, scale, hdr, fps)
+            play = Play(phone, game, size, scale, hdr, fps, sound)
             play.pointer = self._pointer()
             self._make_monitor(play)
             self._plays[phone] = play
             self._save()
+            if sound > 2 and self._speakers:
+                play.sink = self._speakers.make(sound)
             try:
                 if scale != 1:
                     self._try(f"output-scale {play.output} {scale:g}")
@@ -286,6 +298,8 @@ class GamePlays:
         env = [f"{MARK}={game.id}"]
         if play.hdr:
             env += [*HDR_ENV, f"WAYLANDDRV_PRIMARY_MONITOR={play.output}"]
+        if play.sink:
+            env.append(f"PULSE_SINK={play.sink[0]}")
         line = shlex.join(["env", *env, *game.command])
         if game.folder:
             line = f"cd {shlex.quote(game.folder)} && {line}"
@@ -331,6 +345,8 @@ class GamePlays:
             self._left[play.game.id] = {view["id"] for view in views}
         inside = self._inside(pointer, play.output)
         self._try(f"output remove {play.output}")
+        if play.sink:
+            self._speakers.remove(play.sink[0])
         self._save()
         if inside and play.pointer is not None:
             self._try(f"move-cursor {round(play.pointer[0])} {round(play.pointer[1])}")

@@ -134,6 +134,32 @@ def test_the_monitor_is_as_fast_as_the_phone(world):
     assert "output create 1280x720 fps=120" in jff.log
 
 
+def test_surround_has_an_output_of_its_own(world):
+    jff, plays, _ = world
+
+    class Speakers:
+        made = []
+
+        def make(self, channels):
+            self.made.append(channels)
+            return "jfremote", 41
+
+        def remove(self, name):
+            self.made.remove(6)
+
+    plays._speakers = Speakers()
+    it = game()
+    play = plays.enter("phone", it, 1280, 720, sound=6)
+    assert jff.log[-1] == f"spawn-sh env JFREMOTE_GAME={it.id} PULSE_SINK=jfremote run 'it now'"
+    jff.open(5)
+    plays.front(play)
+    assert plays.sink("phone", 5) == 41 and plays.sink("phone", 6) is plays.sink("tablet", 5) is None
+    plays.leave(play)
+    assert not Speakers.made
+    plays.enter("phone", game("b"), 1280, 720)  # stereo is played as always
+    assert not Speakers.made and "PULSE_SINK" not in jff.log[-1]
+
+
 def test_hdr_with_an_older_jff_is_sdr(world):
     jff, plays, _ = world
     jff.old = True

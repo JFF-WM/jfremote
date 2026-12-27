@@ -48,6 +48,7 @@ from gi.repository import Gtk, Gio, Gdk, GdkPixbuf
 
 import jfremote_admin
 import jfremote_audio as window_audio
+import opus_sound
 import jfremote_bluetooth as bluetooth
 import jfremote_notifications as phone_notifications
 import game_library
@@ -1826,7 +1827,9 @@ phone_screens = phone_screen.PhoneScreens(
     jff, security.state_dir() / "phone_screens.json"
 )
 
-game_plays = game_play.GamePlays(jff, security.state_dir() / "game_plays.json")
+game_plays = game_play.GamePlays(
+    jff, security.state_dir() / "game_plays.json", speakers=opus_sound.Speakers()
+)
 
 
 # --- panels: the phone can ask for them to be hidden while it is connected --------------------------
@@ -2487,6 +2490,11 @@ def wanted_hdr(text):
     return max(peak, HDR_PEAK_MIN) if peak else 0
 
 
+def wanted_channels(text):
+    """2, 6 (5.1) or 8 (7.1) channels of sound."""
+    return int(text) if text in ("6", "8") else 2
+
+
 def open_game_stream(
     view_id,
     max_w,
@@ -2720,7 +2728,7 @@ async def play_game(number):
     """Starts a game of `/api/games` on a monitor of its own, w x h, and streams its window in front.
 
     Query: w, h, fps, bitrate, codec, video and hdr as `/ws/game` has them (with hdr the monitor is an
-    HDR one, up to that peak), freeze=0 to let the game run on when the phone leaves. A phone that comes back gets the game it left.
+    HDR one, up to that peak), sound=6 or 8 to give the game a 5.1 or 7.1 output, freeze=0 to let the game run on when the phone leaves. A phone that comes back gets the game it left.
 
     Server -> app: `{"waiting": name}` while there is no window, `{"window": {id, app_id, title}}`
     with `{"stream": ...}` and the frames of `/ws/game` for each window that comes to the front (a
@@ -2741,6 +2749,7 @@ async def play_game(number):
     codec = args.get("codec") if args.get("codec") in GAME_CODECS else "auto"
     video = wanted_video(args.get("video"))
     hdr = wanted_hdr(args.get("hdr"))
+    sound = wanted_channels(args.get("sound"))
     client = websocket.scope.get("client")
     address = websocket.remote_addr
 
@@ -2749,7 +2758,7 @@ async def play_game(number):
         if game is None:
             raise JffError("this game is not installed any more")
         return game_plays.enter(
-            device["id"], game, width, height, hdr=hdr, fps=fps
+            device["id"], game, width, height, hdr=hdr, fps=fps, sound=sound
         )
 
     def open_stream(view_id):
@@ -3075,9 +3084,12 @@ def audio_target(view_id, device=None):
 async def audio_stream(view_id):
     """The sound of a window for Gaming Mode, for as long as the app keeps this open.
 
+    Query: codec=opus, and with it channels=6 or 8 for surround. Without it, stereo PCM.
+
     Server -> app: first a text message `{"audio": {rate, channels, format}}` (or `{"error": ...}`
-    and a close), then binary messages of raw PCM, 16 bit little endian, interleaved, a few
-    milliseconds each. Nothing is sent while the window is silent. It needs the control
+    and a close), then binary messages. `format` s16le: raw PCM, 16 bit little endian, interleaved, a
+    few milliseconds each. `format` opus: a packet of 10 ms each, `head` is the OpusHead in hex, which
+    puts the channels in the order FL FR FC LFE BL BR SL SR. Nothing is sent while the window is silent. It needs the control
     permission, like `/ws/game`, and private windows are never captured.
     """
     if not ip_in_allowed_range(websocket.remote_addr):
@@ -3102,24 +3114,27 @@ async def audio_stream(view_id):
             await websocket.receive()
 
     listener = asyncio.ensure_future(listen())
-    audio = window_audio.WindowAudio(pid, app_id, title)
+    opus = None
+    channel_map = window_audio.STEREO
+    if websocket.args.get("codec") == "opus":
+        try:
+            opus = opus_sound.OpusEncoder(wanted_channels(websocket.args.get("channels")))
+            channel_map = opus_sound.VORBIS[opus.channels]
+        except opus_sound.OpusError as e:
+            print(f"sound: {e}")  # as PCM then
+    audio = window_audio.WindowAudio(
+        pid, app_id, title, channel_map, game_plays.sink(device["id"], view_id)
+    )
     sid = server_control.register_session(
         device, "audio", websocket.remote_addr, detail=f"window #{view_id}"
     )
     try:
-        await websocket.send(
-            json.dumps(
-                {
-                    "audio": {
-                        "rate": window_audio.RATE,
-                        "channels": window_audio.CHANNELS,
-                        "format": "s16le",
-                    }
-                }
-            )
-        )
+        info = {"rate": window_audio.RATE, "channels": len(channel_map), "format": "s16le"}
+        if opus:
+            info |= {"format": "opus", "head": opus.head.hex()}
+        await websocket.send(json.dumps({"audio": info}))
         audio.start()
-        next_check = 0.0
+        next_check = heard = 0.0
         while True:
             now = time.monotonic()
             if now >= next_check:
@@ -3133,13 +3148,22 @@ async def audio_stream(view_id):
                     await websocket.close(code=1008)
                     return
             chunk = audio.take()
-            if chunk:
-                await websocket.send(chunk)
+            if opus is None:
+                packets = [chunk] if chunk else []
+            elif chunk:
+                heard = now
+                packets = opus.encode(chunk)
+            else:
+                packets = opus.flush() if now - heard > window_audio.STALE else []
+            for packet in packets:
+                await websocket.send(packet)
             await asyncio.sleep(window_audio.TICK)
     finally:
         server_control.unregister_session(sid)
         listener.cancel()
         audio.close()  # stops the recordings (parec) of this window
+        if opus:
+            opus.close()
 
 
 # --- dragging windows: hold a modifier and the left button while the pointer moves --------------
