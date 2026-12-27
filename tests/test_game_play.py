@@ -218,6 +218,8 @@ def test_running_reads_the_environment(tmp_path):
 
 
 class FakeConn:
+    video = "h264"
+
     def __init__(self, view_id):
         import queue
 

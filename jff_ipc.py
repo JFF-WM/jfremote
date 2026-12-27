@@ -176,11 +176,14 @@ def _read_line(conn):
 
 
 class WindowStreamConn:
-    """One `window-stream` session (`output-stream` with `output`, a monitor) over its own jff connection (framed H.264 access units).
+    """One `window-stream` session (`output-stream` with `output`, a monitor) over its own jff connection (framed access units).
 
     jff stops the stream when this connection closes, so the stream cannot outlive jfremote or the
     phone that asked for it. Each frame is `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big
-    endian) followed by `len` bytes of Annex-B H.264; flag 1 is a keyframe, flag 2 end of stream.
+    endian) followed by `len` bytes of video; flag 1 is a keyframe, flag 2 end of stream.
+
+    `video` is what the client can decode, the best first (`av1`, `hevc`, `h264`). `self.video` is what
+    jff made of it: Annex-B H.264 or H.265, or AV1 OBUs.
     """
 
     HEADER = 20
@@ -194,6 +197,7 @@ class WindowStreamConn:
         codec="auto",
         path=None,
         output=None,
+        video=(),
     ):
         words = [
             *(
@@ -208,6 +212,16 @@ class WindowStreamConn:
         ]
         if max_size:
             words.append(f"max={int(max_size[0])}x{int(max_size[1])}")
+        wanted = [f"video={','.join(video)}"] if video else []
+        try:
+            self._start(words + wanted, path)
+        except JffError as err:
+            if not wanted or "unknown stream option" not in str(err):
+                raise
+            self._start(words, path)  # an older jff, it only makes h264
+        self.video = self.info.get("video") or "h264"
+
+    def _start(self, words, path):
         self._buf = b""
         self._conn = None
         try:

@@ -26,11 +26,12 @@ from jff_ipc import (  # noqa: E402
 class FakeJff:
     """A unix socket server that records what it is sent and answers with `reply` lines."""
 
-    def __init__(self, path, replies=(), frames=()):
+    def __init__(self, path, replies=(), frames=(), turns=()):
         self.path = str(path)
         self.received = []
         self._replies = list(replies)
         self._frames = list(frames)
+        self._turns = list(turns)  # one reply for each connection instead
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._server.bind(self.path)
         os.chmod(self.path, 0o600)
@@ -62,7 +63,7 @@ class FakeJff:
             self.received.append(data)
             if not data:
                 return
-            for reply in self._replies:
+            for reply in [self._turns.pop(0)] if self._turns else self._replies:
                 conn.sendall(reply if isinstance(reply, bytes) else reply.encode())
             for frame in self._frames:
                 conn.sendall(frame)
@@ -188,6 +189,38 @@ def test_window_stream_is_always_the_ipc_form_and_reads_frames(runtime):
     # it relays the framed IPC stream over its own pinned-TLS, paired-device connection
     assert words[:3] == ["window-stream", "7", "format=framed"]
     assert not any(w.startswith(("ws=", "token=", "detach")) for w in words), words
+
+
+def test_window_stream_asks_for_what_the_phone_decodes(runtime):
+    short, servers = runtime
+    fake = FakeJff(
+        short / "jff.wayland-1.sock",
+        turns=[
+            '{"ok":true,"video":"hevc"}\n',
+            '{"ok":false,"error":"unknown stream option \\"video\\""}\n',
+            '{"ok":true}\n',
+            '{"ok":false,"error":"no window with id 7"}\n',
+        ],
+    )
+    servers.append(fake)
+
+    def asked():  # it also connects without a word, to see whose socket it is
+        return [line for line in fake.received if line]
+
+    stream = WindowStreamConn(7, video=("av1", "hevc", "h264"))
+    stream.close()
+    assert stream.video == "hevc"
+    assert asked()[-1].split()[-1] == b"video=av1,hevc,h264"
+
+    # an older jff is asked again without it
+    stream = WindowStreamConn(7, video=("hevc", "h264"))
+    stream.close()
+    assert stream.video == "h264"
+    assert b"video=" in asked()[-2] and b"video=" not in asked()[-1]
+
+    with pytest.raises(JffError, match="no window"):
+        WindowStreamConn(7, video=("hevc", "h264"))
+    assert len(asked()) == 4
 
 
 def test_window_stream_refuses_a_foreign_jff_without_crashing(runtime, monkeypatch):

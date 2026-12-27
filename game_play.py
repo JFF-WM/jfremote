@@ -476,7 +476,8 @@ class Show:
                 }
             )
             keys = ("width", "height", "fps", "encoder", "gpu")
-            await self._send({"stream": {key: conn.info.get(key) for key in keys}})
+            stream = {key: conn.info.get(key) for key in keys}
+            await self._send({"stream": {**stream, "video": conn.video}})
             while True:
                 try:
                     frame, flags = await self._blocking(conn.read_frame)
