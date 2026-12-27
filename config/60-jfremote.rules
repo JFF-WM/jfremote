@@ -1,0 +1,11 @@
+# For jfremote's virtual PlayStation controller: install it as the README says.
+
+# making one
+KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
+
+# games read its motion and its touchpad, and Steam the controller itself
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{uniq}=="02:6a:66:72:00:*", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="0005:054C:0CE6.*", TAG+="uaccess"
+
+# the touchpad is the game's, it does not move the desktop's pointer
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{uniq}=="02:6a:66:72:00:*", ATTRS{name}=="*Touchpad", ENV{LIBINPUT_IGNORE_DEVICE}="1"

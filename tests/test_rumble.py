@@ -174,7 +174,7 @@ def test_the_vibration_says_whose_gamepad_it_is(pads):
     pads.gamepad_button("BTN_SOUTH", 1)
     pads.gamepad_button("BTN_SOUTH", 1, 2)
     for player, pad in zip((0, 2), Pad.made):
-        reader = pads._pads[player][1]
+        reader = pads._pads[player]._reader
         reader._vibration.upload(5, 1000 + player, 0, 0)
         pad.kernel.send(struct.pack("@llHHi", 0, 0, EV_FF, 5, 1))
     end = time.monotonic() + 2

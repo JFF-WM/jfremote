@@ -13,6 +13,9 @@ import struct
 import threading
 import time
 
+import dualsense
+from dualsense import DualSense
+
 MODIFIERS = {
     "S": "KEY_LEFTSHIFT",
     "C": "KEY_LEFTCTRL",
@@ -185,13 +188,75 @@ class VibrationReader(threading.Thread):
         return True
 
 
+class UinputPad:
+    """A plain gamepad that vibrates. `create` is VirtualInput's."""
+
+    def __init__(self, create, on_rumble):
+        evdev = _evdev()
+        ecodes, AbsInfo = evdev.ecodes, evdev.AbsInfo
+        stick = AbsInfo(
+            value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0
+        )
+        trigger = AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)
+        hat = AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)
+        caps = {
+            ecodes.EV_KEY: [ecodes.ecodes[b] for b in GAMEPAD_BUTTONS],
+            ecodes.EV_ABS: [
+                (ecodes.ABS_X, stick),
+                (ecodes.ABS_Y, stick),
+                (ecodes.ABS_RX, stick),
+                (ecodes.ABS_RY, stick),
+                (ecodes.ABS_Z, trigger),
+                (ecodes.ABS_RZ, trigger),
+                (ecodes.ABS_HAT0X, hat),
+                (ecodes.ABS_HAT0Y, hat),
+            ],
+            ecodes.EV_FF: [ecodes.FF_RUMBLE],
+        }
+        self._pad = create(evdev.UInput, caps, name="jfremote gamepad")
+        self._reader = VibrationReader(self._pad.fd, evdev.ff, on_rumble)
+        self._reader.start()
+
+    def button(self, name, pressed):
+        ecodes = _evdev().ecodes
+        if name not in ecodes.ecodes:
+            return  # the touchpad's
+        self._pad.write(ecodes.EV_KEY, ecodes.ecodes[name], int(pressed))
+        self._pad.syn()
+
+    def state(self, lx, ly, rx, ry, lt, rt, hat_x, hat_y):
+        ecodes = _evdev().ecodes
+        for axis, value, low, high in (
+            (ecodes.ABS_X, lx, -32768, 32767),
+            (ecodes.ABS_Y, ly, -32768, 32767),
+            (ecodes.ABS_RX, rx, -32768, 32767),
+            (ecodes.ABS_RY, ry, -32768, 32767),
+            (ecodes.ABS_Z, lt, 0, 255),
+            (ecodes.ABS_RZ, rt, 0, 255),
+            (ecodes.ABS_HAT0X, hat_x, -1, 1),
+            (ecodes.ABS_HAT0Y, hat_y, -1, 1),
+        ):
+            self._pad.write(ecodes.EV_ABS, axis, max(low, min(high, int(value))))
+        self._pad.syn()
+
+    def reset(self):
+        ecodes = _evdev().ecodes
+        for button in GAMEPAD_BUTTONS:
+            self._pad.write(ecodes.EV_KEY, ecodes.ecodes[button], 0)
+        self.state(0, 0, 0, 0, 0, 0, 0, 0)
+
+    def close(self):
+        self._reader.stop()
+        VirtualInput._close(self._pad)
+
+
 class VirtualInput:
     def __init__(self):
         self.on_rumble = lambda player, strong, weak, seconds: None  # called on a thread
         self._lock = threading.Lock()
         self._keyboard = None
         self._mouse = None
-        self._pads = {}  # player -> (gamepad, its VibrationReader)
+        self._pads = {}  # player -> UinputPad or DualSense
 
     def _device(self, kind):
         evdev = _evdev()
@@ -200,7 +265,7 @@ class VirtualInput:
             if kind == "keyboard" and self._keyboard is None:
                 keys = [code for code in ecodes.keys if code < ecodes.BTN_MISC]
                 self._keyboard = self._create(
-                    UInput, {ecodes.EV_KEY: keys}, "jfremote keyboard"
+                    UInput, {ecodes.EV_KEY: keys}, name="jfremote keyboard"
                 )
             if kind == "mouse" and self._mouse is None:
                 caps = {
@@ -213,53 +278,41 @@ class VirtualInput:
                     ],
                     ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y, ecodes.REL_WHEEL],
                 }
-                self._mouse = self._create(UInput, caps, "jfremote mouse")
+                self._mouse = self._create(UInput, caps, name="jfremote mouse")
             return {
                 "keyboard": self._keyboard,
                 "mouse": self._mouse,
             }[kind]
 
-    def _pad(self, player):
-        """The gamepad of a player, from 0. A game sees one more controller from their first press on."""
+    def _pad(self, player, dualsense=None):
+        """The gamepad of a player, from 0. A game sees one more controller from their first press on.
+        `dualsense`: whether it has to be one, the other kind is replaced. None: as it is."""
         if player not in range(MAX_PADS):
             raise VirtualInputError(f"no gamepad {player!r}")
-        evdev = _evdev()
-        UInput, ecodes, AbsInfo = evdev.UInput, evdev.ecodes, evdev.AbsInfo
+        there = self._pads.get(player)
+        if dualsense and not isinstance(there, DualSense) and not self.dualsense_supported():
+            dualsense = False
+        if there is not None and dualsense not in (None, isinstance(there, DualSense)):
+            self.gamepad_close(player)
         with self._lock:
             if player not in self._pads:
-                stick = AbsInfo(
-                    value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0
+
+                def rumble(*motors):
+                    self.on_rumble(player, *motors)
+
+                self._pads[player] = (
+                    self._create(DualSense, player, rumble)
+                    if dualsense
+                    else UinputPad(self._create, rumble)
                 )
-                trigger = AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)
-                hat = AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)
-                caps = {
-                    ecodes.EV_KEY: [ecodes.ecodes[b] for b in GAMEPAD_BUTTONS],
-                    ecodes.EV_ABS: [
-                        (ecodes.ABS_X, stick),
-                        (ecodes.ABS_Y, stick),
-                        (ecodes.ABS_RX, stick),
-                        (ecodes.ABS_RY, stick),
-                        (ecodes.ABS_Z, trigger),
-                        (ecodes.ABS_RZ, trigger),
-                        (ecodes.ABS_HAT0X, hat),
-                        (ecodes.ABS_HAT0Y, hat),
-                    ],
-                    ecodes.EV_FF: [ecodes.FF_RUMBLE],
-                }
-                pad = self._create(UInput, caps, "jfremote gamepad")
-                reader = VibrationReader(
-                    pad.fd, evdev.ff, lambda *motors: self.on_rumble(player, *motors)
-                )
-                reader.start()
-                self._pads[player] = pad, reader
-            return self._pads[player][0]
+            return self._pads[player]
 
     @staticmethod
-    def _create(uinput, caps, name):
+    def _create(kind, *args, **named):
         try:
-            return uinput(caps, name=name)
-        except (PermissionError, FileNotFoundError, OSError) as err:
-            raise VirtualInputError(f"cannot open /dev/uinput: {err}") from err
+            return kind(*args, **named)
+        except OSError as err:
+            raise VirtualInputError(f"cannot make a virtual {kind.__name__}: {err}") from err
 
     @staticmethod
     def _code(name, prefix):
@@ -315,28 +368,35 @@ class VirtualInput:
         if dx or dy:
             mouse.syn()
 
+    dualsense_supported = staticmethod(dualsense.supported)
+
+    def gamepad_plug(self, dualsense, player=0):
+        """The controller a player has now. With `dualsense` games get its motion and its touchpad."""
+        self._pad(player, bool(dualsense))
+
     def gamepad_button(self, button, pressed, player=0):
         """Press (1) or release (0) a gamepad button."""
-        if button not in GAMEPAD_BUTTONS:
+        if button != "TOUCHPAD" and button not in GAMEPAD_BUTTONS:
             raise VirtualInputError(f"unknown gamepad button {button!r}")
-        ecodes = _evdev().ecodes
-        pad = self._pad(player)
-        pad.write(ecodes.EV_KEY, ecodes.ecodes[button], 1 if pressed else 0)
-        pad.syn()
+        self._pad(player).button(button, bool(pressed))
 
     def gamepad_state(self, lx, ly, rx, ry, lt, rt, hat_x, hat_y, player=0):
         """Update all analog sticks, triggers, and D-pad hat in one sync."""
-        ecodes = _evdev().ecodes
-        pad = self._pad(player)
-        pad.write(ecodes.EV_ABS, ecodes.ABS_X, max(-32768, min(32767, int(lx))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_Y, max(-32768, min(32767, int(ly))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_RX, max(-32768, min(32767, int(rx))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_RY, max(-32768, min(32767, int(ry))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_Z, max(0, min(255, int(lt))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_RZ, max(0, min(255, int(rt))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_HAT0X, max(-1, min(1, int(hat_x))))
-        pad.write(ecodes.EV_ABS, ecodes.ABS_HAT0Y, max(-1, min(1, int(hat_y))))
-        pad.syn()
+        self._pad(player).state(lx, ly, rx, ry, lt, rt, hat_x, hat_y)
+
+    def gamepad_motion(self, phone_us, gyro, accel, player=0):
+        """See DualSense.motion. The other kind of gamepad has none."""
+        pad = self._pad(player, True)
+        if isinstance(pad, DualSense):
+            pad.motion(phone_us, gyro, accel)
+
+    def gamepad_touch(self, finger, down, x, y, player=0):
+        """See DualSense.touch."""
+        if finger not in (0, 1):
+            raise VirtualInputError(f"no finger {finger!r}")
+        pad = self._pad(player, True)
+        if isinstance(pad, DualSense):
+            pad.touch(finger, down, x, y)
 
     def close(self):
         """Destroy the virtual devices, so a stopped jfremote leaves no pad behind."""
@@ -359,10 +419,9 @@ class VirtualInput:
     def gamepad_close(self, player):
         """Takes a player's gamepad away, as if its cable was pulled."""
         with self._lock:
-            pad, reader = self._pads.pop(player, (None, None))
+            pad = self._pads.pop(player, None)
         if pad is not None:
-            reader.stop()
-            self._close(pad)
+            pad.close()
 
     def gamepads(self):
         """The players that have a gamepad now."""
@@ -370,21 +429,6 @@ class VirtualInput:
 
     def gamepad_reset(self, player=0):
         """Release all buttons and center all axes of a gamepad (safe if never opened)."""
-        if player not in self._pads:
-            return
-        ecodes = _evdev().ecodes
-        pad = self._pads[player][0]
-        for b in GAMEPAD_BUTTONS:
-            pad.write(ecodes.EV_KEY, ecodes.ecodes[b], 0)
-        for axis in (
-            ecodes.ABS_X,
-            ecodes.ABS_Y,
-            ecodes.ABS_RX,
-            ecodes.ABS_RY,
-            ecodes.ABS_Z,
-            ecodes.ABS_RZ,
-            ecodes.ABS_HAT0X,
-            ecodes.ABS_HAT0Y,
-        ):
-            pad.write(ecodes.EV_ABS, axis, 0)
-        pad.syn()
+        pad = self._pads.get(player)
+        if pad is not None:
+            pad.reset()

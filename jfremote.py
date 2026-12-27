@@ -3687,6 +3687,8 @@ async def websocket_session(session_id):
                 and '"jff_ping"' not in message
                 and '"gamepad_state"' not in message
                 and '"gamepad_button"' not in message
+                and '"gamepad_motion"' not in message
+                and '"gamepad_touch"' not in message
                 and '"set_clipboard"' not in message
                 and '"type_text"' not in message
                 and '"press_key"' not in message
@@ -4370,6 +4372,8 @@ async def websocket_session(session_id):
                             "scroll_speed": config.get("scroll_speed"),
                             "phone_screen": True,
                             "gamepads": MAX_PADS,
+                            # whether they can have motion and a touchpad (/dev/uhid)
+                            "gamepad_motion": keys.dualsense_supported(),
                             # whether `window_touch` works with the jff that is running
                             "window_touch": await asyncio.get_running_loop().run_in_executor(
                                 None, virtual_touch.supported
@@ -4521,6 +4525,28 @@ async def websocket_session(session_id):
                         )
                     continue
 
+                # [dualsense, player]: the controller that this player has now
+                # [phone's clock in us, 3 of the gyro in degrees/s, 3 of the accelerometer in m/s2, player]
+                # [finger 0 or 1, down, x, y from 0 to 1, player]: on the controller's touchpad
+                if command in ("gamepad_plug", "gamepad_motion", "gamepad_touch"):
+                    try:
+                        *rest, player = args
+                        if command == "gamepad_plug":
+                            (dualsense,) = rest
+                            keys.gamepad_plug(dualsense, player)
+                        elif command == "gamepad_motion":
+                            phone_us, *turn = (float(value) for value in rest)
+                            if len(turn) != 6 or not all(map(math.isfinite, turn)):
+                                raise ValueError("it needs 3 of the gyro and 3 of the accelerometer")
+                            keys.gamepad_motion(phone_us, turn[:3], turn[3:], player)
+                        else:
+                            finger, down, x, y = rest
+                            keys.gamepad_touch(finger, down, float(x), float(y), player)
+                        pad_players[player] = g.rumble
+                    except Exception as e:
+                        await websocket.send(json.dumps({"error": f"{command} failed: {e}"}))
+                    continue
+
                 if command == "gamepad_reset":
                     # the game was left, or the controller of the player in args went away
                     try:
@@ -4550,6 +4576,8 @@ if __name__ == "__main__":
     print(f"certificate fingerprint (sha256): {CERT_FINGERPRINT}")
     if not devices.all():
         print("No phone is paired yet: run `python jfremote.py pair`")
+    if not keys.dualsense_supported():
+        print("Gamepads have no gyro and touchpad: /dev/uhid is not allowed, see Setup in the README")
     try:
         app.run(
             host=BIND_ADDRESS,
