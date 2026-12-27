@@ -323,6 +323,10 @@ def test_the_phone_sees_the_window_in_front(world, monkeypatch):
             await until(b"frame1")
             jff.open(2)
             await until(b"frame2")
+            jff.get(2)["pointer_locked"] = True
+            await until({"pointer_locked": True})
+            jff.get(2)["pointer_locked"] = False
+            await until({"pointer_locked": False})
             jff.views.clear()
             play.alive -= 100
             why = await asyncio.wait_for(run, 5)
@@ -333,6 +337,7 @@ def test_the_phone_sees_the_window_in_front(world, monkeypatch):
     assert why == "" and refused is None
     shown = [m["window"]["id"] for m in sent if isinstance(m, dict) and "window" in m]
     assert shown == [1, 2]
+    assert len([m for m in sent if isinstance(m, dict) and "pointer_locked" in m]) == 2  # nothing from an older jff
     json.dumps([m for m in sent if isinstance(m, dict)])
 
 

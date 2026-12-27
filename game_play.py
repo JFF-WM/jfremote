@@ -453,7 +453,7 @@ class Show:
         return await asyncio.get_running_loop().run_in_executor(self._pool, call, *args)
 
     async def _watch(self):
-        candidate, checked = None, 0.0
+        candidate, checked, locked = None, 0.0, None
         while self._ended is None:
             view, over = None, None
             try:
@@ -470,6 +470,10 @@ class Show:
             if over is not None:
                 self._end(over)
                 return
+            # None from an older jff: the phone goes by its own setting then
+            if view and view.get("pointer_locked") != locked:
+                locked = view.get("pointer_locked")
+                await self._send({"pointer_locked": locked})
             number = view and view["id"]
             if self._shown is None:
                 self._wanted = view
