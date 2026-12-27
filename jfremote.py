@@ -61,7 +61,7 @@ import virtual_touch
 import web_screen
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from stream_rate import SAMPLE_S, PhoneSocket, RateControl
-from virtual_input import VirtualInput
+from virtual_input import MAX_PADS, VirtualInput
 
 jff = Jff()
 keys = VirtualInput()
@@ -2069,10 +2069,11 @@ class ServerControl:
             scales.shutdown()
             layers.shutdown()
             reset_cursor_size()
-            try:
-                keys.gamepad_reset()
-            except Exception:
-                pass
+            for player in keys.gamepads():
+                try:
+                    keys.gamepad_reset(player)
+                except Exception:
+                    pass
 
         await loop.run_in_executor(None, _restore_sync)
         security.log_event("admin restored desktop state (scales/panels/cursor)")
@@ -3490,16 +3491,18 @@ async def follow_notes():
 
 
 class PadRumble:
-    """The vibration of the virtual gamepad on its way to one phone, only the newest."""
+    """The vibration of the virtual gamepads on its way to one phone, only the newest of each."""
 
     def __init__(self):
         self._loop = asyncio.get_running_loop()
         self._changed = asyncio.Event()
-        self._motors = (0, 0, 0.0)
+        self._motors = {}  # player -> (strong, weak, until)
+        self._due = {}  # player -> when to tell the phone
 
-    def set(self, strong, weak, until):
+    def set(self, player, strong, weak, until):
         def apply():
-            self._motors = (strong, weak, until)
+            self._motors[player] = (strong, weak, until)
+            self._due[player] = 0.0
             self._changed.set()
 
         try:
@@ -3508,33 +3511,54 @@ class PadRumble:
             pass  # jfremote is stopping
 
     async def follow(self):
-        """Sends `{"rumble": [strong, weak, ms]}` (motors 0 to 255). The phone stops by itself after
-        `ms`, so a vibration that goes on is said again, and one whose end got lost does not."""
-        again = None
+        """Sends `{"rumble": [strong, weak, ms, player]}` (motors 0 to 255). The phone stops by itself
+        after `ms`, so a vibration that goes on is said again, and one whose end got lost does not."""
         while True:
+            wait = max(0.0, min(self._due.values()) - time.monotonic()) if self._due else None
             try:
-                await asyncio.wait_for(self._changed.wait(), again)
+                await asyncio.wait_for(self._changed.wait(), wait)
             except asyncio.TimeoutError:
                 pass
             self._changed.clear()
-            strong, weak, until = self._motors
-            left = until - time.monotonic()
-            on = left > 0 and (strong or weak)
-            again = RUMBLE_MAX_S * 0.75 if on and left > RUMBLE_MAX_S else None
-            ms = int(min(left, RUMBLE_MAX_S) * 1000) if on else 0
-            motors = [-(-m // 257) if on else 0 for m in (strong, weak)]
-            await websocket.send(json.dumps({"rumble": [*motors, ms]}))
+            now = time.monotonic()
+            for player in [p for p, at in self._due.items() if at <= now]:
+                del self._due[player]
+                strong, weak, until = self._motors[player]
+                left = until - now
+                on = left > 0 and (strong or weak)
+                if on and left > RUMBLE_MAX_S:
+                    self._due[player] = now + RUMBLE_MAX_S * 0.75
+                ms = int(min(left, RUMBLE_MAX_S) * 1000) if on else 0
+                motors = [-(-m // 257) if on else 0 for m in (strong, weak)]
+                await websocket.send(json.dumps({"rumble": [*motors, ms, player]}))
             await asyncio.sleep(0.015)  # games set it with every frame
 
 
 RUMBLE_MAX_S = 2.0
-pad_player = None  # the PadRumble of the phone that last used the gamepad
+PADS_STAY_S = 60  # how long the other players keep their controllers when the phone's connection drops
+pad_players = {}  # player -> the PadRumble of the phone that last used their gamepad
 
 
-def rumble_changed(strong, weak, seconds):
-    if pad_player is not None:
+def rumble_changed(player, strong, weak, seconds):
+    phone = pad_players.get(player)
+    if phone is not None:
         until = math.inf if seconds is None else time.monotonic() + seconds
-        pad_player.set(strong, weak, until)
+        phone.set(player, strong, weak, until)
+
+
+def pads_let_go(phone, only=None):
+    """Lets go of what this phone holds on its gamepads, or on the one of a single player."""
+    for player in [p for p, used_by in pad_players.items() if used_by is phone]:
+        if only is None or player == only:
+            del pad_players[player]
+            keys.gamepad_reset(player)
+
+
+def close_spare_pads():
+    """The first gamepad always stays, many games look for one only when they start."""
+    for player in keys.gamepads():
+        if player and player not in pad_players:
+            keys.gamepad_close(player)
 
 
 keys.on_rumble = rumble_changed
@@ -3542,7 +3566,6 @@ keys.on_rumble = rumble_changed
 
 @app.websocket("/ws")
 async def handle_client():
-    global pad_player
     # what this phone asked of the monitors is held until this socket closes
     g.scale_session = uuid.uuid4().hex
     g.touch = virtual_touch.TouchSession()
@@ -3557,8 +3580,11 @@ async def handle_client():
             g.notes_task.cancel()
         if g.get("rumble_task") is not None:
             g.rumble_task.cancel()
-            if pad_player is g.rumble:
-                pad_player = None
+            try:
+                pads_let_go(g.rumble)
+            except Exception as e:
+                print(f"gamepad: could not let go: {e}")
+            asyncio.get_running_loop().call_later(PADS_STAY_S, close_spare_pads)
         g.touch.close()  # jff cancels the fingers that were still down
         try:
             g.held.release()
@@ -3570,10 +3596,6 @@ async def handle_client():
         server_control.unregister_session(sid)
         scales.release(g.scale_session)
         layers.release(g.scale_session)
-        try:
-            keys.gamepad_reset()
-        except Exception:
-            pass
         # a phone that leaves mid-drag (screen off, wifi gone) must not leave keys held down
         if drag_modifier is not None:
             try:
@@ -3588,7 +3610,6 @@ jff_ping_tasks = (
 
 
 async def websocket_session(session_id):
-    global pad_player
     client_ip = websocket.remote_addr
 
     # close the connection if the ip isn't whitin the allowed range
@@ -4348,6 +4369,7 @@ async def websocket_session(session_id):
                             "touchpad_speed": config.get("touchpad_speed"),
                             "scroll_speed": config.get("scroll_speed"),
                             "phone_screen": True,
+                            "gamepads": MAX_PADS,
                             # whether `window_touch` works with the jff that is running
                             "window_touch": await asyncio.get_running_loop().run_in_executor(
                                 None, virtual_touch.supported
@@ -4466,16 +4488,17 @@ async def websocket_session(session_id):
                     continue
 
                 if command == "gamepad_button":
-                    if len(args) != 2:
+                    if len(args) not in (2, 3):
                         await websocket.send(
                             json.dumps(
                                 {"error": "Invalid arguments for gamepad_button"}
                             )
                         )
                         continue
-                    pad_player = g.rumble
                     try:
-                        keys.gamepad_button(args[0], int(args[1]))
+                        player = int(args[2]) if len(args) == 3 else 0
+                        keys.gamepad_button(args[0], int(args[1]), player)
+                        pad_players[player] = g.rumble
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Gamepad button failed: {str(e)}"})
@@ -4483,14 +4506,15 @@ async def websocket_session(session_id):
                     continue
 
                 if command == "gamepad_state":
-                    if len(args) != 8:
+                    if len(args) not in (8, 9):
                         await websocket.send(
                             json.dumps({"error": "Invalid arguments for gamepad_state"})
                         )
                         continue
-                    pad_player = g.rumble
                     try:
-                        keys.gamepad_state(*args)
+                        player = int(args[8]) if len(args) == 9 else 0
+                        keys.gamepad_state(*args[:8], player)
+                        pad_players[player] = g.rumble
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Gamepad state failed: {str(e)}"})
@@ -4498,9 +4522,14 @@ async def websocket_session(session_id):
                     continue
 
                 if command == "gamepad_reset":
-                    if pad_player is g.rumble:
-                        pad_player = None
-                    keys.gamepad_reset()
+                    # the game was left, or the controller of the player in args went away
+                    try:
+                        pads_let_go(g.rumble, int(args[0]) if args else None)
+                        close_spare_pads()
+                    except Exception as e:
+                        await websocket.send(
+                            json.dumps({"error": f"Gamepad reset failed: {str(e)}"})
+                        )
                     continue
 
                 await websocket.send(

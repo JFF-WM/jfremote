@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 ff = pytest.importorskip("evdev.ff")
 
-from virtual_input import Vibration, VibrationReader  # noqa: E402
+from virtual_input import MAX_PADS, Vibration, VibrationReader, VirtualInput, VirtualInputError  # noqa: E402
 
 EV_FF, EV_UINPUT = 0x15, 0x0101
 
@@ -106,3 +106,78 @@ def test_effects_add_up_and_end():
     vibration.play(9, 1)  # never uploaded
     vibration.erase(1)
     assert vibration.now() == (0, 0, 0.0)
+
+
+class Pad:
+    """In the place of evdev's UInput."""
+
+    made = []
+
+    def __init__(self, caps, name):
+        self.kernel, end = socket.socketpair()
+        self.end = end
+        end.setblocking(False)
+        self.fd, self.written, self.closed = end.fileno(), [], False
+        Pad.made.append(self)
+
+    def write(self, kind, code, value):
+        self.written.append((kind, code, value))
+
+    def syn(self):
+        pass
+
+    def close(self):
+        self.closed = True
+        self.end.close()
+
+
+@pytest.fixture
+def pads(monkeypatch):
+    import evdev
+
+    Pad.made = []
+    monkeypatch.setattr(evdev, "UInput", Pad)
+    keys = VirtualInput()
+    yield keys
+    keys.close()
+    assert all(pad.closed for pad in Pad.made) and not keys.gamepads()
+
+
+def test_every_player_has_a_gamepad(pads):
+    pads.gamepad_button("BTN_SOUTH", 1)
+    pads.gamepad_button("BTN_EAST", 1, 1)
+    pads.gamepad_state(100, 0, 0, 0, 0, 0, 0, 0, 1)
+    first, second = Pad.made
+    assert first.written == [(1, 304, 1)]
+    assert second.written[:2] == [(1, 305, 1), (3, 0, 100)]
+    pads.gamepad_reset(1)
+    assert (1, 305, 0) in second.written and len(first.written) == 1
+    pads.gamepad_reset(3)  # never opened
+    for player in (MAX_PADS, -1):
+        with pytest.raises(VirtualInputError):
+            pads.gamepad_button("BTN_SOUTH", 1, player)
+    assert pads.gamepads() == [0, 1]
+
+
+def test_a_gamepad_that_leaves_comes_back_with_a_press(pads):
+    pads.gamepad_button("BTN_SOUTH", 1, 1)
+    pads.gamepad_close(1)
+    pads.gamepad_close(1)
+    assert Pad.made[0].closed and pads.gamepads() == []
+    pads.gamepad_button("BTN_SOUTH", 1, 1)
+    assert len(Pad.made) == 2 and pads.gamepads() == [1]
+
+
+def test_the_vibration_says_whose_gamepad_it_is(pads):
+    heard = []
+    pads.on_rumble = lambda player, *motors: heard.append((player, *motors))
+    pads.gamepad_button("BTN_SOUTH", 1)
+    pads.gamepad_button("BTN_SOUTH", 1, 2)
+    for player, pad in zip((0, 2), Pad.made):
+        reader = pads._pads[player][1]
+        reader._vibration.upload(5, 1000 + player, 0, 0)
+        pad.kernel.send(struct.pack("@llHHi", 0, 0, EV_FF, 5, 1))
+    end = time.monotonic() + 2
+    while len(heard) < 2 and time.monotonic() < end:
+        time.sleep(0.005)
+    assert sorted(heard) == [(0, 1000, 0, None), (2, 1002, 0, None)]

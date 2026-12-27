@@ -8,7 +8,7 @@ app talks to the server through a websocket (`/ws`) and a few JSON routes.
 
 - Pointer: move, click, scroll, screen zoom (jff's `zoom` magnifier, the `zoom` command) and window drag, through jff's IPC (`jff_ipc.py`).
 - Keys: typed through a virtual keyboard (`virtual_input.py`, uinput).
-- Gamepad: a virtual one that vibrates. What a game asks of its motors goes to the phone that last used the pad, as `{"rumble": [strong, weak, ms]}` on `/ws` (motors 0 to 255).
+- Gamepad: a virtual one that vibrates. One for each player, up to four: `gamepad_button`, `gamepad_state` and `gamepad_reset` take the player last, from 0 (without, the first; a reset without one is for all). The other players' appear with their first press and go when they leave. What a game asks of its motors goes to the phone that last used that pad, as `{"rumble": [strong, weak, ms, player]}` on `/ws` (motors 0 to 255).
 - Volume (`pactl` or `amixer`), fullscreen, overview, close window.
 - Lists for the app: the menu cards (`menu.json`), installed apps, Steam games, monitors, scripts.
 - Games: `GET /api/games` lists what is installed through Steam (also games added to it by hand), Heroic, Lutris, Bottles (its Library), Faugus and the Epic launcher, native or from Flathub, and applications that are games, with covers and when each was played (`game_library.py`). It needs the menu permission.
