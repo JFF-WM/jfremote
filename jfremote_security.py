@@ -608,8 +608,9 @@ class DeviceStore:
 
     # pairing
 
-    def start_pairing(self, permissions=CONTROL, seconds=PAIR_SECONDS):
-        """Opens a pairing: returns (code, expiry). Only a hash of the code is stored."""
+    def start_pairing(self, permissions=CONTROL, seconds=PAIR_SECONDS, menu=False):
+        """Opens a pairing: returns (code, expiry). Only a hash of the code is stored. With `menu`
+        the device may use the menu from the start, a browser is of no use without."""
         if permissions not in PERMISSIONS:
             raise ValueError(f"access must be one of: {', '.join(PERMISSIONS)}")
         # short enough to type into a browser, and three guesses are all there are
@@ -619,6 +620,7 @@ class DeviceStore:
             "code_hash": hash_token(code),
             "expires": expires,
             "permissions": permissions,
+            "menu": menu is True and permissions == CONTROL,
             "wrong": 0,
         }
         with self._file_lock():
@@ -676,6 +678,8 @@ class DeviceStore:
             self.pairing_path.unlink()
             devices = self._read()
             device, token = self._new_device(devices, name, pending["permissions"], ip)
+            if pending.get("menu") is True:
+                devices[device["id"]]["menu"] = device["menu"] = True
             self._write(devices)
         self.refresh(force=True)
         return self._normalize_device(device), token
@@ -1034,7 +1038,7 @@ def _print_qr(text):
         print(f"(could not draw the QR code: {e})")
 
 
-def open_pairing(store, ini, permissions, host=None, port=None):
+def open_pairing(store, ini, permissions, host=None, port=None, menu=False):
     """Opens a pairing and returns what the QR carries.
 
     A dict: `uri`, `host`, `port`, `fp`, `bt` (the Bluetooth adapter, "" without one), `bt_missing`
@@ -1058,7 +1062,7 @@ def open_pairing(store, ini, permissions, host=None, port=None):
         raise PairingSetupError("Could not find this PC's address: pass it with --host")
     port = port or DEFAULT_PORT
     _, _, fp = ensure_certificate()
-    code, expires = store.start_pairing(permissions)
+    code, expires = store.start_pairing(permissions, menu=menu)
     uri = "jfremote://pair?" + urllib.parse.urlencode(
         {
             "v": 1,

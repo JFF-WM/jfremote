@@ -296,6 +296,7 @@ class AdminSite:
             permissions = (
                 security.VIEW if data.get("view_only") is True else security.CONTROL
             )
+            menu = data.get("menu") is True
             host = data.get("host") or None
             if host is not None and (
                 not isinstance(host, str) or not HOST_RE.match(host)
@@ -306,7 +307,7 @@ class AdminSite:
                 info = await loop.run_in_executor(
                     None,
                     lambda: security.open_pairing(
-                        self.store, self.ini, permissions, host, self.server_port
+                        self.store, self.ini, permissions, host, self.server_port, menu
                     ),
                 )
             except security.PairingSetupError as e:
@@ -317,7 +318,9 @@ class AdminSite:
                 "permissions": permissions,
                 "before": {d["id"] for d in self.store.all()},
             }
-            security.log_event(f"admin opened a pairing ({permissions})")
+            security.log_event(
+                f"admin opened a pairing ({permissions}{', menu' if menu else ''})"
+            )
             return jsonify(
                 {
                     "uri": info["uri"],

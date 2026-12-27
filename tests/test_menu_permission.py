@@ -128,3 +128,13 @@ def test_websocket_menu_commands():
         "get_clipboard",
     }
     assert "set_clipboard" not in sec.MENU_COMMANDS  # also used outside the menu
+
+
+def test_a_code_can_come_with_the_menu(store):
+    code, _ = store.start_pairing(menu=True)
+    device, _token = store.pair_device(code, "Firefox on Linux", "10.0.0.5")
+    assert device["menu"] is True and sec.menu_allowed(store.get(device["id"]))
+    code, _ = store.start_pairing()
+    assert store.pair_device(code, "Phone", "10.0.0.5")[0]["menu"] is False
+    code, _ = store.start_pairing(sec.VIEW, menu=True)
+    assert store.pair_device(code, "Watcher", "10.0.0.5")[0]["menu"] is False

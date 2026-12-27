@@ -85,3 +85,15 @@ def test_unknown_device_is_404(site):
 def test_page_has_the_menu_column(site):
     assert "<th>Menu</th>" in admin.PAGE
     assert "/menu" in admin.PAGE
+
+
+def test_a_browser_is_paired_with_the_menu(site):
+    status, opened = call(site, "POST", "/api/pair", {"menu": True, "host": "10.0.0.2"})
+    assert status == 200
+    code = opened["code"].replace("-", "")
+    status, _ = sec.handle_pair(
+        site.store, sec.AttemptLimiter(), "10.0.0.9", {"code": code, "name": "Firefox"}
+    )
+    assert status == 200
+    status, done = call(site, "GET", "/api/pair")
+    assert (done["state"], done["device"]["menu"]) == ("paired", True)
