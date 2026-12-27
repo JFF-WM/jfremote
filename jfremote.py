@@ -61,6 +61,7 @@ import virtual_touch
 import web_screen
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from stream_rate import SAMPLE_S, PhoneSocket, RateControl
+from video_link import Endpoint, VideoLink
 from virtual_input import MAX_PADS, VirtualInput
 
 jff = Jff()
@@ -2533,19 +2534,42 @@ def open_game_stream(
         raise
 
 
-async def follow_link(conn, client, kbps):
+video_endpoint = Endpoint()
+
+
+async def open_video_link(args, tell, send_slow, need_key):
+    """The way for a stream's video. A phone that can take it over UDP says udp=1."""
+    link = VideoLink(video_endpoint, tell, send_slow, need_key)
+    if args.get("udp") == "1" and await video_endpoint.open(BIND_ADDRESS, jfremote_port):
+        await link.offer()
+    return link
+
+
+async def follow_link(conn, client, kbps, link=None):
     """Keep a game stream's bitrate at what the link to the phone takes, `kbps` at most."""
     phone = PhoneSocket.find(client)
     if phone is None:
         return
     rate = RateControl(kbps)
     phone.limit_backlog(kbps)
+    fast, told = False, kbps
     try:
         while (seen := phone.read()) is not None:
-            wanted = rate.update(time.monotonic(), *seen)
+            if link is not None and link.fast != fast:
+                fast = link.fast
+                rate.restart()
+            if fast:
+                wanted = rate.update(time.monotonic(), *link.read(), link.lost_now)
+            else:
+                wanted = rate.update(time.monotonic(), *seen)
             if wanted is not None:
-                conn.set_bitrate(wanted)
                 phone.limit_backlog(wanted)
+                if fast:
+                    link.forget_loss()
+            video = link.video_part(rate.kbps) if fast else rate.kbps
+            if wanted is not None or abs(video - told) > told / 10:
+                told = video
+                conn.set_bitrate(video)
             await asyncio.sleep(SAMPLE_S)
     finally:
         phone.close()
@@ -2599,6 +2623,10 @@ async def game_stream(view_id):
     premultiplied and in base64, `scale` of them for one of the PC's. Null while the game shows none.
 
     App -> server: the text `keyframe` when the decoder lost its place and needs one.
+
+    With udp=1 there is also `{"udp": {"id", "key"}}`: the frames come over UDP, to the same port, once
+    that works (see video_link.py). `{"udp": {"epoch", "from"}}` then says from which frame on, and epoch 0
+    that they come here again.
 
     jff stops encoding when this socket closes. It needs the control permission, like the pad.
     """
@@ -2671,16 +2699,17 @@ async def game_stream(view_id):
         await websocket.send(json.dumps(message))
 
     listener = asyncio.ensure_future(listen())
-    follower = None
-    if conn.info.get("live_bitrate"):  # an older jff keeps the bitrate it started with
-        follower = asyncio.ensure_future(
-            follow_link(conn, websocket.scope.get("client"), bitrate)
-        )
+    follower = link = None
     sid = server_control.register_session(
         device, "game", websocket.remote_addr, detail=f"window #{view_id}"
     )
     pointer = cursor = None
     try:
+        link = await open_video_link(args, tell, websocket.send, conn.request_keyframe)
+        if conn.info.get("live_bitrate"):  # an older jff keeps the bitrate it started with
+            follower = asyncio.ensure_future(
+                follow_link(conn, websocket.scope.get("client"), bitrate, link)
+            )
         info = conn.info
         await websocket.send(
             json.dumps(
@@ -2720,13 +2749,15 @@ async def game_stream(view_id):
                 await websocket.send(json.dumps({"error": "The window stream ended"}))
                 await websocket.close(code=1000)
                 return
-            await websocket.send(frame)
+            await link.send(frame)
             if flags & 2:  # end of stream
                 await websocket.close(code=1000)
                 return
     finally:
         server_control.unregister_session(sid)
         listener.cancel()
+        if link is not None:
+            link.close()
         if pointer is not None:
             pointer.cancel()
         if cursor is not None:
@@ -2811,12 +2842,15 @@ async def play_game(number):
 
     async def follow(conn):
         if conn.info.get("live_bitrate"):
-            await follow_link(conn, client, bitrate)
+            await follow_link(conn, client, bitrate, link)
 
     async def send(message):
-        await websocket.send(
-            json.dumps(message) if isinstance(message, dict) else message
-        )
+        if not isinstance(message, dict):
+            await link.send(message)
+            return
+        await websocket.send(json.dumps(message))
+        if "stream" in message:
+            await link.new_stream()
 
     try:
         play = await entered_play(enter)
@@ -2829,6 +2863,7 @@ async def play_game(number):
         game_plays, play, send, open_stream, follow, allowed, play_pool
     )
     left = False
+    link = None
 
     @copy_current_websocket_context
     async def listen():
@@ -2848,6 +2883,7 @@ async def play_game(number):
         device, "game", address, detail=play.game.name
     )
     try:
+        link = await open_video_link(args, send, websocket.send, show.request_keyframe)
         why = await show.run()
         left = True
         if why is not None:
@@ -2856,6 +2892,8 @@ async def play_game(number):
     finally:
         server_control.unregister_session(sid)
         listener.cancel()
+        if link is not None:
+            link.close()
         if cursor is not None:
             cursor.cancel()
         loop.run_in_executor(

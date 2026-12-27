@@ -22,6 +22,7 @@ HOLD_S = 3.0  # a clear link before the bitrate goes up
 PROBE_S = 10.0  # the same to go past what was too much before, doubled each time it still is
 PROBE_MAX_S = 60.0
 STEP_UP = 1.4
+LOSS = 0.08  # of the packets, over UDP, a link that has too much to do
 BACKLOG_MS = 400  # video the kernel may keep, what comes after waits in jff, which skips it
 
 # linux/tcp.h: an option the socket module has only since Python 3.13, and the parts of tcp_info read here
@@ -132,13 +133,23 @@ class RateControl:
         steady = min(third) * 6 >= last[1] - first[1]
         return max(0.0, standing * 8 / arrived - last[3]), arrived, steady
 
-    def update(self, now, acked, waiting, min_rtt_ms):
-        """One look at the socket. The new bitrate, None when it stays."""
+    def restart(self):
+        """The video takes another way now."""
+        self._samples.clear()
+
+    def update(self, now, acked, waiting, min_rtt_ms, loss=0.0):
+        """One look at the socket. The new bitrate, None when it stays. `loss`: the part of the packets
+        that did not arrive, which TCP keeps to itself."""
         self._samples.append((now, acked, waiting, min_rtt_ms))
         seen = self._queue(now)
         if seen is None:
             return None
         queue, arrived, steady = seen
+        if loss > LOSS and queue <= QUEUE_MS:
+            # packets that wait too long at the access point are dropped: the queue never shows
+            first, last = self._samples[0], self._samples[-1]
+            queue = QUEUE_MS + 1
+            arrived = min(self.kbps, (last[1] - first[1]) * 8 / (last[0] - first[0]) / 1000)
         if queue > QUEUE_MS:
             self._clear_since = None
             if self._queued_since is None:

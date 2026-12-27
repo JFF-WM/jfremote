@@ -46,6 +46,7 @@ and `pactl` or `amixer`.
    ```
 
 3. `python jfremote.py`, then allow the port, for example `sudo ufw allow from 192.168.1.0/24 to any port 5000`.
+   It is for TCP and UDP: the video of games goes over UDP, where bad Wi-Fi freezes it less (`video_link.py`). With UDP blocked it takes the websocket.
 4. In the app's Settings: the PC address, port 5000 and the same token.
 5. For gyro and touchpad, once: allow `/dev/uhid`, then start jfremote again. Without it they are left out, all else works.
 

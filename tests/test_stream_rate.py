@@ -79,3 +79,17 @@ def test_the_socket_of_a_phone_is_found_and_read():
     finally:
         for sock in (ours, phone, server):
             sock.close()
+
+
+def test_packets_that_get_lost_cut_the_bitrate():
+    rate, now, acked, cuts = RateControl(10000), 0.0, 0, []
+    for step in range(60):
+        now, acked = step * SAMPLE_S, acked + int(5000 * 125 * SAMPLE_S)
+        cuts.append(rate.update(now, acked, 0, 5.0, loss=0.4 if step < 20 else 0.0))
+    cuts = [kbps for kbps in cuts if kbps]
+    assert len(cuts) == 1 and 3500 < cuts[0] < 4500
+
+
+def test_a_few_lost_packets_do_not():
+    rate = RateControl(10000)
+    assert not any(rate.update(n * SAMPLE_S, n * 60000, 0, 5.0, loss=0.05) for n in range(100))
