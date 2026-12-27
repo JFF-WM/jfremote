@@ -62,6 +62,17 @@ def make(tmp_path, jff, delay=60):
     return ps.PhoneScreens(jff, tmp_path / "s.json", delay)
 
 
+def test_a_fast_phone_gets_a_fast_monitor(tmp_path):
+    jff = FakeJff()
+    make(tmp_path, jff).show("a", 7, 1920, 1080, 1, full=True, fps=120)
+    assert "output create 1920x1080 fps=120" in jff.log
+    # an older jff refuses it
+    jff = FakeJff()
+    jff.fail = "output create 1920x1080 fps"
+    make(tmp_path, jff).show("a", 7, 1920, 1080, 1, full=True, fps=120)
+    assert "output create 1920x1080" in jff.log and jff.view["output"] == "TRANSIENT-0"
+
+
 def test_it_goes_to_the_phone_and_comes_back_as_it_was(tmp_path):
     jff = FakeJff()
     before = dict(jff.view)

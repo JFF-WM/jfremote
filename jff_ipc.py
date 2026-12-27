@@ -175,6 +175,21 @@ def _read_line(conn):
     return data.decode()
 
 
+def create_output(jff, width, height, fps=60, hdr=0):
+    """Make a virtual monitor of `fps` frames a second, with a peak of `hdr` cd/m² an HDR one. An older
+    jff knows neither and makes a plain one of 60. Gives jff's reply."""
+    size = f"output create {width}x{height}"
+    rate = f" fps={fps}" if fps > 60 else ""
+    light = f" hdr={hdr}" if hdr else ""
+    for more in dict.fromkeys((rate + light, light)):
+        if more:
+            try:
+                return jff.request(size + more)
+            except JffError as err:
+                print(f"virtual monitor: {err}")
+    return jff.request(size)
+
+
 class WindowStreamConn:
     """One `window-stream` session (`output-stream` with `output`, a monitor) over its own jff connection (framed access units).
 

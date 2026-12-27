@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from jff_ipc import JffError
+from jff_ipc import JffError, create_output
 
 MARK = "JFREMOTE_GAME"
 SIDE_MIN, SIDE_MAX = 320, 3840
@@ -35,9 +35,10 @@ SHARED = re.compile(r"^(steam(webhelper)?$|heroic|net\.lutris|lutris|com\.usebot
 class Play:
     """One game on one phone's monitor."""
 
-    def __init__(self, phone, game, size, scale=1, hdr=0):
+    def __init__(self, phone, game, size, scale=1, hdr=0, fps=60):
         self.phone, self.game, self.size, self.scale = phone, game, size, scale
         self.hdr_wanted = hdr  # the peak of the phone's screen in cd/m², 0 for SDR
+        self.fps = fps
         self.hdr = False  # jff made an HDR monitor
         self.desk = not game.command  # a monitor for any app, no game
         self.output = None
@@ -117,7 +118,7 @@ class GamePlays:
         with self._lock:
             return {game.id for game in games if self._known(game, views)}
 
-    def enter(self, phone, game, width, height, scale=1, hdr=0):
+    def enter(self, phone, game, width, height, scale=1, hdr=0, fps=60):
         """The phone wants to play: starts the game, or brings back the one it left."""
         size = tuple(max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
         with self._lock:
@@ -125,8 +126,8 @@ class GamePlays:
             play = self._plays.get(phone)
             if play is not None:
                 here = any(o.get("name") == play.output for o in self._jff.outputs())
-                was = (play.game.id, play.size, play.scale, play.hdr_wanted)
-                same = was == (game.id, size, scale, hdr)
+                was = (play.game.id, play.size, play.scale, play.hdr_wanted, play.fps)
+                same = was == (game.id, size, scale, hdr, fps)
                 if same and here:
                     play.users += 1
                     return play
@@ -135,7 +136,7 @@ class GamePlays:
                 other.game.id == game.id for other in self._plays.values()
             ):
                 raise JffError("this game is on another phone")
-            play = Play(phone, game, size, scale, hdr)
+            play = Play(phone, game, size, scale, hdr, fps)
             play.pointer = self._pointer()
             self._make_monitor(play)
             self._plays[phone] = play
@@ -159,10 +160,7 @@ class GamePlays:
             return play
 
     def _make_monitor(self, play):
-        line = f"output create {play.size[0]}x{play.size[1]}"
-        made = self._try(f"{line} hdr={play.hdr_wanted}") if play.hdr_wanted else None
-        if made is None:  # also an older jff, it knows no `hdr`
-            made = self._jff.request(line)
+        made = create_output(self._jff, *play.size, play.fps, play.hdr_wanted)
         play.output, play.hdr = made["output"], made.get("hdr") is True
 
     def measure(self, play):

@@ -125,6 +125,15 @@ def test_a_phone_with_hdr_gets_an_hdr_monitor(world):
     assert not plays.enter("phone", it, 1280, 720).hdr  # it changed its mind
 
 
+def test_the_monitor_is_as_fast_as_the_phone(world):
+    jff, plays, _ = world
+    play = plays.enter("phone", game(), 1280, 720, hdr=800, fps=120)
+    assert jff.log[0] == "output create 1280x720 fps=120 hdr=800"
+    assert plays.enter("phone", game(), 1280, 720, hdr=800, fps=120) is play
+    assert plays.enter("phone", game(), 1280, 720, fps=120) is not play
+    assert "output create 1280x720 fps=120" in jff.log
+
+
 def test_hdr_with_an_older_jff_is_sdr(world):
     jff, plays, _ = world
     jff.old = True

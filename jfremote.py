@@ -2446,8 +2446,8 @@ async def windows_stream():
 
 # what the app may ask for: the box the picture must fit (px), frames per second, bitrate (kbps)
 GAME_SIZE_MIN, GAME_SIZE_MAX = 320, 3840
-GAME_FPS_MAX = 120
-GAME_BITRATE_MIN, GAME_BITRATE_MAX = 500, 50000
+GAME_FPS_MAX = 144
+GAME_BITRATE_MIN, GAME_BITRATE_MAX = 500, 100000
 GAME_CODECS = ("auto", "vaapi", "x264")
 GAME_VIDEO = ("av1", "hevc", "h264")
 HDR_PEAK_MIN, HDR_PEAK_MAX = 100, 10000  # cd/m², what jff takes
@@ -2513,7 +2513,7 @@ def open_game_stream(
             view_id, fps, bitrate, (max_w, max_h), codec, video=video, hdr=hdr
         )
     phone_screens.show(
-        device["id"], view_id, max_w, max_h, phone_scale, phone_full
+        device["id"], view_id, max_w, max_h, phone_scale, phone_full, fps
     )
     try:
         return WindowStreamConn(
@@ -2748,7 +2748,9 @@ async def play_game(number):
         game = installed_games.get(number)
         if game is None:
             raise JffError("this game is not installed any more")
-        return game_plays.enter(device["id"], game, width, height, hdr=hdr)
+        return game_plays.enter(
+            device["id"], game, width, height, hdr=hdr, fps=fps
+        )
 
     def open_stream(view_id):
         return open_game_stream(

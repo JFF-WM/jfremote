@@ -10,7 +10,7 @@ import os
 import threading
 import time
 
-from jff_ipc import JffError
+from jff_ipc import JffError, create_output
 
 SIDE_MIN, SIDE_MAX = 320, 3840
 SCALE_MIN, SCALE_MAX = 1.0, 4.0
@@ -47,14 +47,14 @@ class PhoneScreens:
         screen = self._screens.get(phone)
         return screen is not None and screen["window"] == view_id
 
-    def show(self, phone, view_id, width, height, scale, full=False):
+    def show(self, phone, view_id, width, height, scale, full=False, fps=60):
         """Bring a window to the phone, maximized or, for a game, fullscreen (`full`).
 
         A phone that comes back in time finds it still there.
         """
         width, height = (max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
         scale = max(SCALE_MIN, min(SCALE_MAX, float(scale)))
-        asked = [width, height, scale, bool(full)]
+        asked = [width, height, scale, bool(full), int(fps)]
         with self._lock:
             self._cancel(phone)
             screen = self._screens.get(phone)
@@ -140,20 +140,19 @@ class PhoneScreens:
         if at is not None:
             self._try(f"move-cursor {round(at[0])} {round(at[1])}")
 
-    def _create(self, width, height, scale):
+    def _create(self, width, height, scale, fps):
         """The name of a virtual monitor. A jff that cannot scale one gets a smaller one instead."""
-        name = self._jff.request(f"output create {width}x{height}")["output"]
+        name = create_output(self._jff, width, height, fps)["output"]
         if scale == 1:
             return name
         reply = self._try(f"output-scale {name} {scale:g}")
         if reply is not None and abs(float(reply.get("scale", 1)) - scale) < 0.05:
             return name
         self._try(f"output remove {name}")
-        return self._jff.request(
-            f"output create {round(width / scale)}x{round(height / scale)}"
-        )["output"]
+        small = round(width / scale), round(height / scale)
+        return create_output(self._jff, *small, fps)["output"]
 
-    def _send(self, phone, view_id, width, height, scale, full):
+    def _send(self, phone, view_id, width, height, scale, full, fps):
         view = self._window(view_id)
         if view is None:
             raise JffError(f"no window with id {view_id}")
@@ -171,11 +170,11 @@ class PhoneScreens:
             "fullscreen": bool(view.get("fullscreen")),
             "minimized": bool(view.get("minimized")),
             "sticky": bool(view.get("sticky")),
-            "asked": [width, height, scale, full],
+            "asked": [width, height, scale, full, fps],
             "users": 1,
             "pointer": pointer,
         }
-        screen["output"] = self._create(width, height, scale)
+        screen["output"] = self._create(width, height, scale, fps)
         self._screens[phone] = screen
         self._save()
         try:
