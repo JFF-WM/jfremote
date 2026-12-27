@@ -372,3 +372,48 @@ def test_the_cursor_is_told_when_it_changes(monkeypatch):
 def test_playing_needs_the_menu():
     assert security.needs_menu("/ws/play/abc")
     assert not security.needs_menu("/ws/player")
+
+
+class FakeMain:
+    def __init__(self, log):
+        self.log = log
+
+    def hold(self):
+        self.log.append("hold")
+
+    def let_go(self):
+        self.log.append("let go")
+
+
+def test_the_monitor_is_the_main_one_until_the_game_is_up(tmp_path, monkeypatch):
+    jff = FakeJff()
+
+    def main(output):
+        jff.log.append(f"main {output}")
+        return [FakeMain(jff.log)]
+
+    plays = gp.GamePlays(jff, tmp_path / "plays.json", alive=lambda marks: False, main=main)
+    play = plays.enter("phone", game(), 2400, 1080)
+    assert jff.log.index("main TRANSIENT-0") < len(jff.log) - 1  # before it is started
+    assert jff.log[-1].startswith("spawn-sh")
+    plays.front(play)
+    assert jff.log[-1] == "hold"
+    jff.open(5)
+    plays.front(play)
+    monkeypatch.setattr(gp, "MAIN_S", 0.0)
+    jff.log.clear()
+    plays.front(play)
+    assert "hold" not in jff.log
+    plays.leave(play)
+    assert jff.log.index("let go") < jff.log.index("output remove TRANSIENT-0")
+
+
+def test_a_game_starts_without_an_x_server(tmp_path):
+    from x11_primary import primaries
+
+    jff = FakeJff()
+    plays = gp.GamePlays(
+        jff, tmp_path / "plays.json", main=lambda output: primaries(output, displays=[])
+    )
+    plays.enter("phone", game(), 2400, 1080)
+    assert jff.log[-1].startswith("spawn-sh")

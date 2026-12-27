@@ -59,6 +59,7 @@ import jff_theme
 import phone_screen
 import virtual_touch
 import web_screen
+import x11_primary
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from stream_rate import SAMPLE_S, PhoneSocket, RateControl
 from video_link import Endpoint, VideoLink
@@ -1831,7 +1832,10 @@ phone_screens = phone_screen.PhoneScreens(
 )
 
 game_plays = game_play.GamePlays(
-    jff, security.state_dir() / "game_plays.json", speakers=opus_sound.Speakers()
+    jff,
+    security.state_dir() / "game_plays.json",
+    speakers=opus_sound.Speakers(),
+    main=x11_primary.primaries,
 )
 
 

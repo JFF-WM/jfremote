@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from jff_ipc import JffError, create_output
+from jfremote_audio import X11Error
 
 MARK = "JFREMOTE_GAME"
 SIDE_MIN, SIDE_MAX = 320, 3840
@@ -24,6 +25,7 @@ QUIET_S = 6.0  # no window and no process for this long: the game is over
 OPEN_S = 60.0  # the same before its first window: Steam syncs the saves first
 START_S = 240.0  # processes, but no window
 ADOPT_S = 12.0  # an app that runs already opens the new window itself, without the mark
+MAIN_S = 15.0  # after its last new window a game knows how big it is
 FREEZE_TRIES = 5  # an X11 window can be frozen once the X server knows it has the keyboard
 
 # what the Protons that can do HDR look at, it only works without X11
@@ -55,6 +57,8 @@ class Play:
         self.looked = 0.0
         self.own = False  # the game's own process was there, not only its launcher's
         self.freeze = not self.desk
+        self.main = []  # holds the monitor as the main one for X11 games while they start
+        self.new_window = None  # when the last one came
 
     @property
     def marks(self):
@@ -91,8 +95,9 @@ def running(marks, proc=Path("/proc")):
 class GamePlays:
     """One game per phone. Every method blocks: run it in a thread."""
 
-    def __init__(self, jff, state_file, delay=4.0, alive=running, speakers=None):
+    def __init__(self, jff, state_file, delay=4.0, alive=running, speakers=None, main=None):
         self._jff = jff
+        self._main = main  # `x11_primary.primaries`
         self._speakers = speakers
         self._file = state_file
         self._delay = delay
@@ -164,6 +169,8 @@ class GamePlays:
                 for view in reversed(views):  # the one in front last
                     self._bring(play, view)
                 if not views and game.command:
+                    # it opens as big as the main monitor, and may stay that big
+                    play.main = self._main(play.output) if self._main else []
                     self._launch(play)
             except JffError as err:
                 self._leave(play)
@@ -242,6 +249,7 @@ class GamePlays:
             self._adopt(play, self._jff.windows())
         else:
             self._look(play)
+            self._hold_main(play)
         # a Steam that was started here has its own window, no use once the game runs
         after = play.own and len(play.marks) > 1
         views = [
@@ -260,6 +268,17 @@ class GamePlays:
             play.alive = play.shown = time.monotonic()
         # jff lists the window used last first
         return next((view for view in views if view.get("focused")), views[0] if views else None)
+
+    def _hold_main(self, play):
+        """The focus of the PC changes the main monitor, so it is set again until the game is up."""
+        if play.main and time.monotonic() - (play.new_window or time.monotonic()) < MAIN_S:
+            with self._lock:
+                for main in play.main:
+                    try:
+                        main.hold()
+                    except (OSError, X11Error):
+                        play.main = []  # the X server is gone
+                        break
 
     def over(self, play):
         """Why there will be no window any more, None while there may be one."""
@@ -318,6 +337,7 @@ class GamePlays:
         number = view["id"]
         play.windows.add(number)
         play.arranged.add(number)
+        play.new_window = time.monotonic()
         width, height = play.size
         big = view["width"] * view["height"] >= width * height * 0.3
         big = (view.get("maximized") or big) and not play.desk
@@ -344,6 +364,9 @@ class GamePlays:
                 self._try(f"minimize {view['id']}")
         if views:
             self._left[play.game.id] = {view["id"] for view in views}
+        for main in play.main:
+            main.let_go()
+        play.main = []
         inside = self._inside(pointer, play.output)
         self._try(f"output remove {play.output}")
         if play.sink:
