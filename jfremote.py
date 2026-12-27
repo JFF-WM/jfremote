@@ -62,6 +62,8 @@ import web_screen
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from stream_rate import SAMPLE_S, PhoneSocket, RateControl
 from video_link import Endpoint, VideoLink
+from pad_seats import STAY_S as PADS_STAY_S
+from pad_seats import PadSeats
 from virtual_input import MAX_PADS, VirtualInput
 
 jff = Jff()
@@ -3573,30 +3575,26 @@ class PadRumble:
 
 
 RUMBLE_MAX_S = 2.0
-PADS_STAY_S = 60  # how long the other players keep their controllers when the phone's connection drops
-pad_players = {}  # player -> the PadRumble of the phone that last used their gamepad
+pad_seats = PadSeats(keys)
 
 
 def rumble_changed(player, strong, weak, seconds):
-    phone = pad_players.get(player)
-    if phone is not None:
+    if (user := pad_seats.user(player)) is not None:
+        phone, number = user
         until = math.inf if seconds is None else time.monotonic() + seconds
-        phone.set(player, strong, weak, until)
+        phone.set(number, strong, weak, until)
 
 
-def pads_let_go(phone, only=None):
-    """Lets go of what this phone holds on its gamepads, or on the one of a single player."""
-    for player in [p for p, used_by in pad_players.items() if used_by is phone]:
-        if only is None or player == only:
-            del pad_players[player]
-            keys.gamepad_reset(player)
-
-
-def close_spare_pads():
-    """The first gamepad always stays, many games look for one only when they start."""
-    for player in keys.gamepads():
-        if player and player not in pad_players:
-            keys.gamepad_close(player)
+async def pad_player(number, plays=True):
+    """The PC's player for one of this phone's, None when it has no place. The phone is told who
+    somebody new is: `{"pad_player": [number, player]}`."""
+    seat = pad_seats.take(g.rumble, g.device["id"], number, plays)
+    if seat is None:
+        return None
+    player, new = seat
+    if new:
+        await websocket.send(json.dumps({"pad_player": [number, player]}))
+    return player
 
 
 keys.on_rumble = rumble_changed
@@ -3619,10 +3617,10 @@ async def handle_client():
         if g.get("rumble_task") is not None:
             g.rumble_task.cancel()
             try:
-                pads_let_go(g.rumble)
+                pad_seats.let_go(g.rumble)
             except Exception as e:
                 print(f"gamepad: could not let go: {e}")
-            asyncio.get_running_loop().call_later(PADS_STAY_S, close_spare_pads)
+            asyncio.get_running_loop().call_later(PADS_STAY_S + 1, pad_seats.close_spare)
         g.touch.close()  # jff cancels the fingers that were still down
         try:
             g.held.release()
@@ -4538,9 +4536,10 @@ async def websocket_session(session_id):
                         )
                         continue
                     try:
-                        player = int(args[2]) if len(args) == 3 else 0
-                        keys.gamepad_button(args[0], int(args[1]), player)
-                        pad_players[player] = g.rumble
+                        pressed = int(args[1])
+                        player = await pad_player(int(args[2]) if len(args) == 3 else 0, bool(pressed))
+                        if player is not None:
+                            keys.gamepad_button(args[0], pressed, player)
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Gamepad button failed: {str(e)}"})
@@ -4554,9 +4553,9 @@ async def websocket_session(session_id):
                         )
                         continue
                     try:
-                        player = int(args[8]) if len(args) == 9 else 0
-                        keys.gamepad_state(*args[:8], player)
-                        pad_players[player] = g.rumble
+                        player = await pad_player(int(args[8]) if len(args) == 9 else 0, any(args[:8]))
+                        if player is not None:
+                            keys.gamepad_state(*args[:8], player)
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Gamepad state failed: {str(e)}"})
@@ -4568,7 +4567,10 @@ async def websocket_session(session_id):
                 # [finger 0 or 1, down, x, y from 0 to 1, player]: on the controller's touchpad
                 if command in ("gamepad_plug", "gamepad_motion", "gamepad_touch"):
                     try:
-                        *rest, player = args
+                        *rest, number = args
+                        player = await pad_player(number)
+                        if player is None:
+                            continue
                         if command == "gamepad_plug":
                             (dualsense,) = rest
                             keys.gamepad_plug(dualsense, player)
@@ -4580,16 +4582,17 @@ async def websocket_session(session_id):
                         else:
                             finger, down, x, y = rest
                             keys.gamepad_touch(finger, down, float(x), float(y), player)
-                        pad_players[player] = g.rumble
                     except Exception as e:
                         await websocket.send(json.dumps({"error": f"{command} failed: {e}"}))
                     continue
 
                 if command == "gamepad_reset":
-                    # the game was left, or the controller of the player in args went away
+                    # the game was left, or the controller of the player in args went away: it can come
+                    # back, unless a 1 follows
                     try:
-                        pads_let_go(g.rumble, int(args[0]) if args else None)
-                        close_spare_pads()
+                        left = not args or args[1:] == [1]
+                        pad_seats.let_go(g.rumble, int(args[0]) if args else None, left)
+                        pad_seats.close_spare()
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Gamepad reset failed: {str(e)}"})
