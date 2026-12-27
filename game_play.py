@@ -19,6 +19,7 @@ from jff_ipc import JffError, create_output
 MARK = "JFREMOTE_GAME"
 SIDE_MIN, SIDE_MAX = 320, 3840
 LOOK_S = 0.25  # between two looks at the windows
+CURSOR_S = 0.08  # and at the cursor
 QUIET_S = 6.0  # no window and no process for this long: the game is over
 OPEN_S = 60.0  # the same before its first window: Steam syncs the saves first
 START_S = 240.0  # processes, but no window
@@ -406,6 +407,26 @@ class GamePlays:
             tmp.replace(self._file)
         except OSError as err:
             print(f"play: could not write {self._file}: {err}")
+
+
+async def tell_cursor(jff, send, pool=None):
+    """Sends `{"cursor": ...}`, jff's `cursor-image`, whenever the cursor changes, null while the game shows
+    none. Ends by itself with a jff that has no `cursor-image`."""
+    known = ""
+    while True:
+        try:
+            now = await asyncio.get_running_loop().run_in_executor(
+                pool, jff.request, f"cursor-image {known}".strip()
+            )
+        except JffError as err:
+            if "unknown command" in str(err):
+                return
+            now = {"same": True}  # it changed just now, or jff is busy
+        if not now.get("same"):
+            known = now["number"]
+            keys = ("width", "height", "hot_x", "hot_y", "scale", "rgba")
+            await send({"cursor": None if now["hidden"] else {key: now[key] for key in keys}})
+        await asyncio.sleep(CURSOR_S)
 
 
 class Show:

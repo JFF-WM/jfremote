@@ -2593,7 +2593,9 @@ async def game_stream(view_id):
     `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big endian, flag 1 = keyframe, 2 = end of
     stream) and the access unit: Annex-B for `video` h264 and hevc, OBUs for av1. Every keyframe
     carries the headers a decoder needs, and jff starts with one. In between `{"pointer_locked": bool}`
-    when the game takes hold of the pointer or lets go of it.
+    when the game takes hold of the pointer or lets go of it. With cursor=1 also `{"cursor": {width,
+    height, hot_x, hot_y, scale, rgba}}` when the cursor changes, which is not in the video: its pixels,
+    premultiplied and in base64, `scale` of them for one of the PC's. Null while the game shows none.
 
     App -> server: the text `keyframe` when the decoder lost its place and needs one.
 
@@ -2664,6 +2666,9 @@ async def game_stream(view_id):
                 await websocket.send(json.dumps({"pointer_locked": locked}))
             await asyncio.sleep(game_play.LOOK_S)
 
+    async def tell(message):
+        await websocket.send(json.dumps(message))
+
     listener = asyncio.ensure_future(listen())
     follower = None
     if conn.info.get("live_bitrate"):  # an older jff keeps the bitrate it started with
@@ -2673,7 +2678,7 @@ async def game_stream(view_id):
     sid = server_control.register_session(
         device, "game", websocket.remote_addr, detail=f"window #{view_id}"
     )
-    pointer = None
+    pointer = cursor = None
     try:
         info = conn.info
         await websocket.send(
@@ -2692,6 +2697,8 @@ async def game_stream(view_id):
             )
         )
         pointer = asyncio.ensure_future(tell_pointer())
+        if args.get("cursor") == "1":
+            cursor = asyncio.ensure_future(game_play.tell_cursor(jff, tell))
         next_check = 0.0
         while True:
             now = time.monotonic()
@@ -2721,6 +2728,8 @@ async def game_stream(view_id):
         listener.cancel()
         if pointer is not None:
             pointer.cancel()
+        if cursor is not None:
+            cursor.cancel()
         if follower is not None:
             follower.cancel()
         conn.close()  # jff stops the encoder when the connection goes (also wakes a blocked read)
@@ -2747,7 +2756,7 @@ async def entered_play(enter):
 async def play_game(number):
     """Starts a game of `/api/games` on a monitor of its own, w x h, and streams its window in front.
 
-    Query: w, h, fps, bitrate, codec, video and hdr as `/ws/game` has them (with hdr the monitor is an
+    Query: w, h, fps, bitrate, codec, video, hdr and cursor as `/ws/game` has them (with hdr the monitor is an
     HDR one, up to that peak), sound=6 or 8 to give the game a 5.1 or 7.1 output, freeze=0 to let the game run on when the phone leaves. A phone that comes back gets the game it left.
 
     Server -> app: `{"waiting": name}` while there is no window, `{"window": {id, app_id, title}}`
@@ -2831,6 +2840,9 @@ async def play_game(number):
                 left = True
 
     listener = asyncio.ensure_future(listen())
+    cursor = None
+    if args.get("cursor") == "1":
+        cursor = asyncio.ensure_future(game_play.tell_cursor(jff, send))
     sid = server_control.register_session(
         device, "game", address, detail=play.game.name
     )
@@ -2843,6 +2855,8 @@ async def play_game(number):
     finally:
         server_control.unregister_session(sid)
         listener.cancel()
+        if cursor is not None:
+            cursor.cancel()
         loop.run_in_executor(
             None, game_plays.leave if left else game_plays.release, play
         )

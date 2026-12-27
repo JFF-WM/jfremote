@@ -341,6 +341,34 @@ def test_the_phone_sees_the_window_in_front(world, monkeypatch):
     json.dumps([m for m in sent if isinstance(m, dict)])
 
 
+def test_the_cursor_is_told_when_it_changes(monkeypatch):
+    monkeypatch.setattr(gp, "CURSOR_S", 0)
+    arrow = {"width": 1, "height": 1, "hot_x": 0, "hot_y": 0, "scale": 3.0, "rgba": "AAAAAA=="}
+    asked, sent = [], []
+    answers = [
+        {"ok": True, "number": 1, "same": False, "hidden": False, **arrow},
+        {"ok": True, "number": 1, "same": True},
+        JffError("could not draw it"),
+        {"ok": True, "number": 2, "same": False, "hidden": True},
+        JffError('unknown command "cursor-image"'),
+    ]
+
+    class Jff:
+        def request(self, line):
+            asked.append(line)
+            answer = answers[len(asked) - 1]
+            if isinstance(answer, JffError):
+                raise answer
+            return answer
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(gp.tell_cursor(Jff(), send))
+    assert sent == [{"cursor": arrow}, {"cursor": None}]
+    assert asked == ["cursor-image", *["cursor-image 1"] * 3, "cursor-image 2"]
+
+
 def test_playing_needs_the_menu():
     assert security.needs_menu("/ws/play/abc")
     assert not security.needs_menu("/ws/player")
