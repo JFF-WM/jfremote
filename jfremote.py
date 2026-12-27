@@ -1,7 +1,7 @@
 import sys
 
 if __name__ == "__main__" and len(sys.argv) > 1:
-    # `python jfremote.py pair|devices|revoke|access|outputs|admin|rotate-cert`: no jff, uinput or GTK needed for these
+    # `python jfremote.py pair|devices|revoke|access|outputs|admin|rotate-cert|service|restart`: no jff, uinput or GTK needed for these
     from jfremote_security import cli_main
 
     sys.exit(cli_main(sys.argv[1:]))

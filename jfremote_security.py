@@ -1282,6 +1282,20 @@ def cmd_rotate_cert(args, ini, store):
     return 0
 
 
+def cmd_service(args, ini, store):
+    import jfremote_service as service
+
+    if args.state == "wait":
+        return service.wait()
+    return service.turn_on(DEFAULT_PORT) if args.state == "on" else service.turn_off()
+
+
+def cmd_restart(args, ini, store):
+    import jfremote_service as service
+
+    return service.restart()
+
+
 def cli_main(argv, ini_paths=None):
     parser = argparse.ArgumentParser(
         prog="jfremote.py",
@@ -1350,6 +1364,17 @@ def cli_main(argv, ini_paths=None):
     )
     admin.add_argument("--no-open", action="store_true", help="only print the link")
     admin.set_defaults(run=cmd_admin)
+
+    service = sub.add_parser(
+        "service", help="let systemd run jfremote, from every login on, or not"
+    )
+    service.add_argument(
+        "state", choices=("on", "off", "wait"), help="wait: until jff runs, for the service itself"
+    )
+    service.set_defaults(run=cmd_service)
+
+    restart = sub.add_parser("restart", help="restart the service")
+    restart.set_defaults(run=cmd_restart)
 
     args = parser.parse_args(argv)
     ini = load_ini(ini_paths or [os.path.expanduser("~/.config/jfremote/config.ini")])

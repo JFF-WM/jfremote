@@ -57,6 +57,14 @@ and `pactl` or `amixer`.
    sudo udevadm trigger --name-match=uhid
    ```
 
+6. To have it run by itself from every login on, as a systemd service of your user:
+
+   ```
+   python jfremote.py service on
+   ```
+
+   Then `python jfremote.py restart` restarts it, after an update for example, and `journalctl --user -u jfremote -f` shows what it says. What was opened from the phone stays open. `service off` takes it away. The service runs this copy of jfremote with this Python: run `service on` again when one of them moves.
+
 Every request needs `Authorization: Bearer <token>` (only `/static/` is open), and the websocket
 refuses phones outside `local_network_range`.
 
