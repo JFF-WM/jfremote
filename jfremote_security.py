@@ -1099,32 +1099,34 @@ def cmd_pair(args, ini, store):
     before = {d["id"] for d in store.all()}
 
     if info["bt_missing"]:
-        print(
-            "Warning: bluetooth is on in the ini, but no Bluetooth adapter was found (bluetoothctl show)"
-        )
-    print(
-        f"Pairing a phone with {permissions} access. Scan this in the jfconnect app (Settings):\n"
-    )
+        print("Bluetooth is on in the ini, but there is no adapter (bluetoothctl show)\n")
+    print("PHONE: scan this in the jfconnect app (Settings)\n")
     _print_qr(uri)
-    print(f"\nOr paste this link in the app:\n{uri}\n")
-    print(
-        f"In a browser on another computer: open https://{host}:{port} and type {typed_code(info['code'])}\n"
-    )
-    print(f"Address {host}:{port}, certificate {fp[:16]}…")
+    print(f"\nor paste this link in it:\n{uri}\n")
     if bt:
-        print(
-            f"Bluetooth adapter {bt}: the phone must be paired with this PC in the Bluetooth settings first"
-        )
+        print(f"Over Bluetooth ({bt}) the phone has to be paired with this PC first")
     if others:
-        print(
-            f"This PC is also at {', '.join(others)} (use --host to put another in the QR)"
-        )
+        print(f"Other addresses of this PC, for --host: {', '.join(others)}")
+    print(f"Certificate: {fp[:16]}…")
+    if permissions == VIEW:
+        print("View only: it may watch the windows, a browser needs more")
     try:
         probe = socket.create_connection((host, port), timeout=0.5)
         probe.close()
     except OSError:
         print(f"Warning: nothing answers on {host}:{port} yet, is jfremote running?")
-    print(f"The code works once and for {PAIR_SECONDS // 60} minutes. Ctrl+C cancels.")
+    bold, plain = ("\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "")
+    line = "─" * 44
+    # last, where the eyes are
+    print(
+        f"\n{line}\n\n"
+        "  BROWSER on another computer\n\n"
+        f"  Open   {bold}https://{host}:{port}{plain}\n"
+        f"  Code   {bold}{typed_code(info['code'])}{plain}\n\n"
+        f"{line}\n"
+        f"Works once, for {PAIR_SECONDS // 60} minutes. Ctrl+C cancels.",
+        flush=True,
+    )
 
     try:
         while time.time() < expires:

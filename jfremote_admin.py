@@ -560,6 +560,7 @@ button.danger:hover { border-color: var(--red); color: var(--red); }
 .out-list { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .out-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
 .hidden { display: none; }
+#paircode { font-size: 28px; font-weight: 700; letter-spacing: 3px; margin: 0; }
 #qr { width: 220px; height: 220px; border-radius: 8px; background: #ebdbb2; }
 #pairbox { margin-top: 14px, gap: 18px, }
 code { display: block; word-break: break-all; font-size: 12px; color: var(--dim); max-width: 460px; }
@@ -600,6 +601,10 @@ pre { margin: 0; max-height: 280px; overflow: auto; font-size: 12px; white-space
         <div id="pairinfo" class="dim"></div>
         <p class="dim">Or paste this link in the app (Settings):</p>
         <code id="pairlink"></code>
+        <div id="browserpair" class="hidden">
+          <p>In a browser on another computer, open <code id="pairopen"></code> and type</p>
+          <p id="paircode"></p>
+        </div>
         <p><button id="cancel">Cancel pairing</button></p>
       </div>
     </div>
@@ -815,6 +820,7 @@ function finishPairing(message, className) {
   state.className = className || "";
   $("qr").classList.add("hidden");
   $("pairlink").textContent = "";
+  $("browserpair").classList.add("hidden");
   $("cancel").classList.add("hidden");
   loadDevices();
   loadLog();
@@ -857,7 +863,9 @@ $("show").addEventListener("click", async () => {
     if (data.bluetooth) info.push("Bluetooth adapter " + data.bluetooth + ": pair the phone with this PC in the Bluetooth settings first");
     if (data.bluetooth_missing) info.push("Bluetooth is on in the ini, but no adapter was found");
     if (data.others.length) info.push("This PC is also at " + data.others.join(", ") + " (type one above to use it)");
-    info.push("In a browser on another computer: open https://" + data.host + ":" + data.port + " and type " + data.code);
+    $("paircode").textContent = data.code;
+    $("pairopen").textContent = "https://" + data.host + ":" + data.port;
+    $("browserpair").classList.remove("hidden");
     $("pairinfo").textContent = info.join(". ");
     $("pairstate").className = "";
     $("cancel").classList.remove("hidden");
