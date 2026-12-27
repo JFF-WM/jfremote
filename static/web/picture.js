@@ -1,22 +1,18 @@
+import { codecOf } from "./codecs.js";
+
 const HEADER = 20;
 const BEHIND = 6; // frames waiting for the decoder: more than that is a delay
 
-/** The codec string of a keyframe, from its sequence parameters: what WebCodecs asks for. */
-export function codecOf(data) {
-  for (let i = 0; i + 6 < data.length; i++) {
-    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 31) === 7) {
-      return "avc1." + [4, 5, 6].map((n) => data[i + n].toString(16).padStart(2, "0")).join("");
-    }
-  }
-  return null;
-}
-
 /** Decodes jff's frames onto a canvas, the newest as soon as it is there. */
 export class Picture {
-  constructor(canvas, askKeyframe) {
+  /** `refuse(video)`: the browser said it can decode this, and does not. */
+  constructor(canvas, askKeyframe, refuse) {
     this.canvas = canvas;
     this.context = canvas.getContext("2d", { alpha: false, desynchronized: true });
     this.ask = askKeyframe;
+    this.refuse = refuse;
+    this.video = "h264";
+    this.failed = 0; // times in a row without a picture
     this.decoder = null;
     this.setup = "";
     this.needKey = true;
@@ -24,8 +20,11 @@ export class Picture {
     this.shown = false;
   }
 
-  /** Another stream begins. */
-  restart() {
+  /** Another stream begins, of `video`: h264, hevc or av1. */
+  restart(video = "h264") {
+    if (video !== this.video) this.stop();
+    this.video = video;
+    this.failed = 0;
     this.needKey = true;
     this.shown = true;
   }
@@ -48,8 +47,11 @@ export class Picture {
   }
 
   prepare(data, width, height) {
-    const codec = codecOf(data);
-    if (!codec) return this.setup !== "";
+    const codec = codecOf(data, this.video);
+    if (!codec) {
+      if (this.setup === "" && this.video !== "h264") this.giveUp();
+      return this.setup !== "";
+    }
     const setup = `${codec} ${width}x${height}`;
     if (setup === this.setup && this.decoder?.state === "configured") return true;
     this.stop();
@@ -59,6 +61,7 @@ export class Picture {
     this.fit();
     this.decoder = new VideoDecoder({
       output: (frame) => {
+        this.failed = 0;
         this.context.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
         frame.close();
       },
@@ -82,7 +85,14 @@ export class Picture {
 
   lost() {
     this.stop();
+    if (++this.failed >= 2 && this.video !== "h264") return this.giveUp();
     this.wantKey();
+  }
+
+  giveUp() {
+    this.needKey = true;
+    this.failed = 0;
+    this.refuse(this.video);
   }
 
   wantKey() {

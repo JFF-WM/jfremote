@@ -1,3 +1,4 @@
+import { decodable } from "./codecs.js";
 import { Picture } from "./picture.js";
 import { Input } from "./input.js";
 import { Speaker } from "./speaker.js";
@@ -9,6 +10,7 @@ let tab = "games";
 let lists = {};
 let watching = null; // the open Screen
 let speaker = null;
+const refused = new Set(); // video formats that turned out not to work here
 
 function view(name) {
   for (const id of ["pair", "blocked", "home", "screen"]) $(id).hidden = id !== name;
@@ -149,7 +151,10 @@ class Screen {
     this.waiting = []; // apps to open once it is there
     this.over = false;
     this.window = null;
-    this.picture = new Picture($("picture"), () => this.send("keyframe"));
+    this.picture = new Picture($("picture"), () => this.send("keyframe"), (video) => {
+      refused.add(video);
+      this.socket.close(); // and again, without it
+    });
     this.size();
     this.connect();
     this.status(game ? `Starting ${game.name}…` : "Starting…");
@@ -167,8 +172,10 @@ class Screen {
     this.scale = this.game ? 100 : Math.max(100, Math.min(300, Math.round(dense * fit * 100)));
   }
 
-  connect() {
-    const query = new URLSearchParams({ w: this.width, h: this.height, scale: this.scale });
+  async connect() {
+    const video = await decodable(this.width, this.height, refused);
+    if (this.over) return;
+    const query = new URLSearchParams({ w: this.width, h: this.height, scale: this.scale, video });
     if (this.game) query.set("game", this.game.id);
     const socket = new WebSocket(wss(`/ws/screen?${query}`));
     socket.binaryType = "arraybuffer";
@@ -199,7 +206,7 @@ class Screen {
 
   told(message) {
     if (message.stream) {
-      this.picture.restart();
+      this.picture.restart(message.stream.video);
       this.waiting.splice(0).forEach((app) => this.send(`open ${app}`));
     }
     if ("window" in message) {
@@ -214,12 +221,12 @@ class Screen {
   }
 
   open(app) {
-    if (this.socket.readyState === WebSocket.OPEN && this.picture.shown) this.send(`open ${app}`);
+    if (this.socket?.readyState === WebSocket.OPEN && this.picture.shown) this.send(`open ${app}`);
     else this.waiting.push(app);
   }
 
   send(text) {
-    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(text);
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(text);
   }
 
   status(text) {
@@ -229,7 +236,7 @@ class Screen {
   close() {
     this.over = true;
     this.send("leave");
-    this.socket.close();
+    this.socket?.close();
     this.picture.close();
   }
 }

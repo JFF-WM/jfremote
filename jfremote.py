@@ -2908,8 +2908,8 @@ async def play_game(number):
 async def browser_screen():
     """A virtual monitor for a browser, w x h, all of it streamed (see web_screen).
 
-    Query: w, h, scale, fps and bitrate, and game=ID to play one of `/api/games` on it. A browser that
-    comes back finds the windows it left.
+    Query: w, h, scale, fps, bitrate and video (as `/ws/game` has it), and game=ID to play one of
+    `/api/games` on it. A browser that comes back finds the windows it left.
 
     Server -> page: `{"stream": ...}` and the frames of `/ws/game`, `{"window": {id, app_id, title}}`
     for the window in front (null for none), `{"notice": text}`, `{"ended": true}` when the game was
@@ -2969,7 +2969,12 @@ async def browser_screen():
             conn = await loop.run_in_executor(
                 play_pool,
                 lambda: WindowStreamConn(
-                    0, fps, bitrate, (width, height), output=play.output
+                    0,
+                    fps,
+                    bitrate,
+                    (width, height),
+                    output=play.output,
+                    video=wanted_video(args.get("video")),
                 ),
             )
         except JffError as e:
@@ -2996,7 +3001,8 @@ async def browser_screen():
                         await send({"notice": f"Not started: {e}"})
 
         keys_ = ("width", "height", "fps", "encoder", "gpu")
-        await send({"stream": {key: conn.info.get(key) for key in keys_}})
+        stream = {key: conn.info.get(key) for key in keys_}
+        await send({"stream": {**stream, "video": conn.video}})
         listener = asyncio.ensure_future(listen())
         if conn.info.get("live_bitrate"):
             follower = asyncio.ensure_future(follow_link(conn, client, bitrate))
