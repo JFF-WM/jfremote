@@ -183,7 +183,8 @@ class WindowStreamConn:
     endian) followed by `len` bytes of video; flag 1 is a keyframe, flag 2 end of stream.
 
     `video` is what the client can decode, the best first (`av1`, `hevc`, `h264`). `self.video` is what
-    jff made of it: Annex-B H.264 or H.265, or AV1 OBUs.
+    jff made of it: Annex-B H.264 or H.265, or AV1 OBUs. `hdr`: it can show HDR, `self.hdr` is whether
+    it gets that (PQ in BT.2020), only from an HDR monitor.
     """
 
     HEADER = 20
@@ -198,6 +199,7 @@ class WindowStreamConn:
         path=None,
         output=None,
         video=(),
+        hdr=False,
     ):
         words = [
             *(
@@ -213,13 +215,18 @@ class WindowStreamConn:
         if max_size:
             words.append(f"max={int(max_size[0])}x{int(max_size[1])}")
         wanted = [f"video={','.join(video)}"] if video else []
-        try:
-            self._start(words + wanted, path)
-        except JffError as err:
-            if not wanted or "unknown stream option" not in str(err):
-                raise
-            self._start(words, path)  # an older jff, it only makes h264
+        if hdr:
+            wanted.append("hdr=on")
+        while True:
+            try:
+                self._start(words + wanted, path)
+                break
+            except JffError as err:
+                if not wanted or "unknown stream option" not in str(err):
+                    raise
+                wanted.pop()  # an older jff
         self.video = self.info.get("video") or "h264"
+        self.hdr = self.info.get("hdr") is True
 
     def _start(self, words, path):
         self._buf = b""

@@ -59,9 +59,11 @@ class FakeJff:
         self.log.append(line)
         word, *args = line.split()
         if line.startswith("output create"):
+            if "hdr=" in line and self.old:
+                raise JffError(f'"{args[1]} {args[2]}" is not a size, use 1920x1080')
             self.monitors.append(f"TRANSIENT-{self.made}")
             self.made += 1
-            return {"output": self.monitors[-1]}
+            return {"output": self.monitors[-1], "hdr": "hdr=" in line}
         if line.startswith("output remove"):
             self.monitors.remove(args[1])
             for view in self.views:
@@ -108,6 +110,28 @@ def test_starts_marked_on_its_own_monitor(world):
     assert plays.front(play)["id"] == 5
     assert plays.owns("phone", 5) and not plays.owns("other", 5)
     assert jff.get(5)["fullscreen"] and jff.get(5)["sticky"]
+
+
+def test_a_phone_with_hdr_gets_an_hdr_monitor(world):
+    jff, plays, _ = world
+    it = game()
+    play = plays.enter("phone", it, 1280, 720, hdr=800)
+    assert play.hdr and jff.log[0] == "output create 1280x720 hdr=800"
+    assert jff.log[-1] == (
+        f"spawn-sh env JFREMOTE_GAME={it.id} PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 "
+        "DXVK_HDR=1 WAYLANDDRV_PRIMARY_MONITOR=TRANSIENT-0 run 'it now'"
+    )
+    assert plays.enter("phone", it, 1280, 720, hdr=800) is play
+    assert not plays.enter("phone", it, 1280, 720).hdr  # it changed its mind
+
+
+def test_hdr_with_an_older_jff_is_sdr(world):
+    jff, plays, _ = world
+    jff.old = True
+    play = gp.Play("phone", game(), (1280, 720), hdr=800)
+    plays._make_monitor(play)
+    assert play.output == "TRANSIENT-0" and not play.hdr
+    assert "PROTON" not in " ".join(jff.log)
 
 
 def test_steam_games_are_known_by_steams_own_mark(world):
@@ -218,7 +242,7 @@ def test_running_reads_the_environment(tmp_path):
 
 
 class FakeConn:
-    video = "h264"
+    video, hdr = "h264", False
 
     def __init__(self, view_id):
         import queue

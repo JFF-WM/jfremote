@@ -25,6 +25,9 @@ START_S = 240.0  # processes, but no window
 ADOPT_S = 12.0  # an app that runs already opens the new window itself, without the mark
 FREEZE_TRIES = 5  # an X11 window can be frozen once the X server knows it has the keyboard
 
+# what the Protons that can do HDR look at, it only works without X11
+HDR_ENV = ("PROTON_ENABLE_WAYLAND=1", "PROTON_ENABLE_HDR=1", "DXVK_HDR=1")
+
 # freezing one of these would stop more than the game
 SHARED = re.compile(r"^(steam(webhelper)?$|heroic|net\.lutris|lutris|com\.usebottles)", re.I)
 
@@ -32,8 +35,10 @@ SHARED = re.compile(r"^(steam(webhelper)?$|heroic|net\.lutris|lutris|com\.usebot
 class Play:
     """One game on one phone's monitor."""
 
-    def __init__(self, phone, game, size, scale=1):
+    def __init__(self, phone, game, size, scale=1, hdr=0):
         self.phone, self.game, self.size, self.scale = phone, game, size, scale
+        self.hdr_wanted = hdr  # the peak of the phone's screen in cd/m², 0 for SDR
+        self.hdr = False  # jff made an HDR monitor
         self.desk = not game.command  # a monitor for any app, no game
         self.output = None
         self.area = None  # x, y, width, height on the desktop
@@ -112,7 +117,7 @@ class GamePlays:
         with self._lock:
             return {game.id for game in games if self._known(game, views)}
 
-    def enter(self, phone, game, width, height, scale=1):
+    def enter(self, phone, game, width, height, scale=1, hdr=0):
         """The phone wants to play: starts the game, or brings back the one it left."""
         size = tuple(max(SIDE_MIN, min(SIDE_MAX, int(n))) // 2 * 2 for n in (width, height))
         with self._lock:
@@ -120,7 +125,8 @@ class GamePlays:
             play = self._plays.get(phone)
             if play is not None:
                 here = any(o.get("name") == play.output for o in self._jff.outputs())
-                same = (play.game.id, play.size, play.scale) == (game.id, size, scale)
+                was = (play.game.id, play.size, play.scale, play.hdr_wanted)
+                same = was == (game.id, size, scale, hdr)
                 if same and here:
                     play.users += 1
                     return play
@@ -129,9 +135,9 @@ class GamePlays:
                 other.game.id == game.id for other in self._plays.values()
             ):
                 raise JffError("this game is on another phone")
-            play = Play(phone, game, size, scale)
+            play = Play(phone, game, size, scale, hdr)
             play.pointer = self._pointer()
-            play.output = self._jff.request(f"output create {size[0]}x{size[1]}")["output"]
+            self._make_monitor(play)
             self._plays[phone] = play
             self._save()
             try:
@@ -151,6 +157,13 @@ class GamePlays:
                     raise JffError("this needs a newer jff (open-on)") from err
                 raise
             return play
+
+    def _make_monitor(self, play):
+        line = f"output create {play.size[0]}x{play.size[1]}"
+        made = self._try(f"{line} hdr={play.hdr_wanted}") if play.hdr_wanted else None
+        if made is None:  # also an older jff, it knows no `hdr`
+            made = self._jff.request(line)
+        play.output, play.hdr = made["output"], made.get("hdr") is True
 
     def measure(self, play):
         """Where the monitor is now, others can come and go."""
@@ -272,7 +285,10 @@ class GamePlays:
 
     def _launch(self, play):
         game = play.game
-        line = shlex.join(["env", f"{MARK}={game.id}", *game.command])
+        env = [f"{MARK}={game.id}"]
+        if play.hdr:
+            env += [*HDR_ENV, f"WAYLANDDRV_PRIMARY_MONITOR={play.output}"]
+        line = shlex.join(["env", *env, *game.command])
         if game.folder:
             line = f"cd {shlex.quote(game.folder)} && {line}"
         self._jff.request(f"spawn-sh {line}")
@@ -477,7 +493,7 @@ class Show:
             )
             keys = ("width", "height", "fps", "encoder", "gpu")
             stream = {key: conn.info.get(key) for key in keys}
-            await self._send({"stream": {**stream, "video": conn.video}})
+            await self._send({"stream": {**stream, "video": conn.video, "hdr": conn.hdr}})
             while True:
                 try:
                     frame, flags = await self._blocking(conn.read_frame)

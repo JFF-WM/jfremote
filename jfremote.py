@@ -2450,6 +2450,7 @@ GAME_FPS_MAX = 120
 GAME_BITRATE_MIN, GAME_BITRATE_MAX = 500, 50000
 GAME_CODECS = ("auto", "vaapi", "x264")
 GAME_VIDEO = ("av1", "hevc", "h264")
+HDR_PEAK_MIN, HDR_PEAK_MAX = 100, 10000  # cd/m², what jff takes
 # a blocked read per running stream: its own threads, so a game cannot starve the thumbnails
 game_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jfremote-game")
 # a phone that plays a game: its frames, and looks at the windows meanwhile
@@ -2480,6 +2481,12 @@ def wanted_video(text):
     return tuple(dict.fromkeys([*video, "h264"])) if video else ()
 
 
+def wanted_hdr(text):
+    """The peak of the phone's screen in cd/m² from its `hdr=`, 0 when it wants no HDR."""
+    peak = clamp_int(text, 0, HDR_PEAK_MAX, 0)
+    return max(peak, HDR_PEAK_MIN) if peak else 0
+
+
 def open_game_stream(
     view_id,
     max_w,
@@ -2491,6 +2498,7 @@ def open_game_stream(
     phone_scale=None,
     phone_full=False,
     video=(),
+    hdr=False,
 ):
     """Ask jff to encode a window (blocking: run in a thread). Private or disallowed-output windows are never streamed."""
     view = next((v for v in jff.windows() if v["id"] == view_id), None)
@@ -2502,14 +2510,14 @@ def open_game_stream(
         raise JffError("this window is private")
     if phone_scale is None:
         return WindowStreamConn(
-            view_id, fps, bitrate, (max_w, max_h), codec, video=video
+            view_id, fps, bitrate, (max_w, max_h), codec, video=video, hdr=hdr
         )
     phone_screens.show(
         device["id"], view_id, max_w, max_h, phone_scale, phone_full
     )
     try:
         return WindowStreamConn(
-            view_id, fps, bitrate, (max_w, max_h), codec, video=video
+            view_id, fps, bitrate, (max_w, max_h), codec, video=video, hdr=hdr
         )
     except JffError:
         phone_screens.release(device["id"])
@@ -2565,12 +2573,14 @@ async def game_stream(view_id):
     """A window as video for Gaming Mode, for as long as the app keeps this open.
 
     Query: w, h (the box the picture must fit, px), fps, bitrate (kbps), codec (auto|vaapi|x264),
-    video (what the app can decode, the best first: av1,hevc,h264; without it, H.264).
+    video (what the app can decode, the best first: av1,hevc,h264; without it, H.264), hdr (the peak of
+    a screen that shows HDR in cd/m²: a window on an HDR monitor then comes as 10-bit PQ in BT.2020,
+    and `stream` says `"hdr": true`).
     phone_scale=N takes the window off the PC's monitors, onto a virtual one of w x h drawn at that
     scale, until this socket has been closed for a few seconds (see phone_screen.py), fullscreen instead of
     maximized with phone_full=1.
 
-    Server -> app: first a text message `{"stream": {width, height, fps, encoder, gpu, video}}` (or
+    Server -> app: first a text message `{"stream": {width, height, fps, encoder, gpu, video, hdr}}` (or
     `{"error": ...}` and a close), then one binary message per jff frame: the 20 byte header
     `[u32 len][u32 flags][u16 w][u16 h][u64 pts_us]` (big endian, flag 1 = keyframe, 2 = end of
     stream) and the access unit: Annex-B for `video` h264 and hevc, OBUs for av1. Every keyframe
@@ -2616,6 +2626,7 @@ async def game_stream(view_id):
             phone_scale,
             args.get("phone_full") == "1",
             wanted_video(args.get("video")),
+            wanted_hdr(args.get("hdr")) > 0,
         )
     except JffError as e:
         await websocket.send(json.dumps({"error": str(e)}))
@@ -2650,6 +2661,7 @@ async def game_stream(view_id):
                         "encoder": info.get("encoder"),
                         "gpu": info.get("gpu"),
                         "video": conn.video,
+                        "hdr": conn.hdr,
                     }
                 }
             )
@@ -2707,8 +2719,8 @@ async def entered_play(enter):
 async def play_game(number):
     """Starts a game of `/api/games` on a monitor of its own, w x h, and streams its window in front.
 
-    Query: w, h, fps, bitrate, codec and video as `/ws/game` has them, freeze=0 to let the game run on when
-    the phone leaves. A phone that comes back gets the game it left.
+    Query: w, h, fps, bitrate, codec, video and hdr as `/ws/game` has them (with hdr the monitor is an
+    HDR one, up to that peak), freeze=0 to let the game run on when the phone leaves. A phone that comes back gets the game it left.
 
     Server -> app: `{"waiting": name}` while there is no window, `{"window": {id, app_id, title}}`
     with `{"stream": ...}` and the frames of `/ws/game` for each window that comes to the front (a
@@ -2728,6 +2740,7 @@ async def play_game(number):
     bitrate = clamp_int(args.get("bitrate"), GAME_BITRATE_MIN, GAME_BITRATE_MAX, 8000)
     codec = args.get("codec") if args.get("codec") in GAME_CODECS else "auto"
     video = wanted_video(args.get("video"))
+    hdr = wanted_hdr(args.get("hdr"))
     client = websocket.scope.get("client")
     address = websocket.remote_addr
 
@@ -2735,11 +2748,19 @@ async def play_game(number):
         game = installed_games.get(number)
         if game is None:
             raise JffError("this game is not installed any more")
-        return game_plays.enter(device["id"], game, width, height)
+        return game_plays.enter(device["id"], game, width, height, hdr=hdr)
 
     def open_stream(view_id):
         return open_game_stream(
-            view_id, width, height, fps, bitrate, codec, device, video=video
+            view_id,
+            width,
+            height,
+            fps,
+            bitrate,
+            codec,
+            device,
+            video=video,
+            hdr=hdr > 0,
         )
 
     def allowed():

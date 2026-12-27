@@ -223,6 +223,34 @@ def test_window_stream_asks_for_what_the_phone_decodes(runtime):
     assert len(asked()) == 4
 
 
+def test_window_stream_in_hdr(runtime):
+    short, servers = runtime
+    old = '{"ok":false,"error":"unknown stream option \\"%s\\""}\n'
+    fake = FakeJff(
+        short / "jff.wayland-1.sock",
+        turns=[
+            '{"ok":true,"video":"hevc","hdr":true}\n',
+            old % "hdr",
+            '{"ok":true,"video":"hevc"}\n',
+            old % "video",
+            old % "video",
+            '{"ok":true}\n',
+        ],
+    )
+    servers.append(fake)
+
+    def ask():
+        stream = WindowStreamConn(7, video=("hevc", "h264"), hdr=True)
+        stream.close()
+        return stream.video, stream.hdr
+
+    assert ask() == ("hevc", True)
+    asked = [line for line in fake.received if line]
+    assert asked[-1].split()[-2:] == [b"video=hevc,h264", b"hdr=on"]
+    assert ask() == ("hevc", False)  # a jff that knows no HDR
+    assert ask() == ("h264", False)  # one that only knows H.264
+
+
 def test_window_stream_refuses_a_foreign_jff_without_crashing(runtime, monkeypatch):
     short, servers = runtime
     fake = FakeJff(short / "jff.wayland-1.sock", replies=['{"ok":true}\n'])
