@@ -417,3 +417,113 @@ def test_a_game_starts_without_an_x_server(tmp_path):
     )
     plays.enter("phone", game(), 2400, 1080)
     assert jff.log[-1].startswith("spawn-sh")
+
+
+def closing(jff, listens=True):
+    """The windows go when they are asked to, unless they do not listen. A frozen one cannot."""
+
+    def close(number):
+        jff.log.append(f"close {number}")
+        if listens and not jff.get(number)["frozen"]:
+            jff.views = [v for v in jff.views if v["id"] != number]
+
+    def toggle(number):
+        jff.log.append(f"freeze {number}")
+        jff.get(number)["frozen"] = not jff.get(number)["frozen"]
+
+    jff.close, jff.toggle_freeze = close, toggle
+
+
+def test_closes_the_game_that_is_played(world):
+    jff, plays, _ = world
+    closing(jff)
+    it = game()
+    play = plays.enter("phone", it, 1280, 720)
+    jff.open(5)
+    plays.front(play)
+    assert plays.close("phone", it, wait=0.5)
+    assert not jff.views and jff.log[-1] == "close 5"
+    play.shown -= 2
+    assert plays.over(play) == ""  # at once, not after QUIET_S
+
+
+def test_closes_a_game_that_was_left_frozen(world):
+    jff, plays, _ = world
+    closing(jff)
+    it = game()
+    play = plays.enter("phone", it, 1280, 720)
+    jff.open(5)
+    plays.front(play)
+    plays.leave(play)
+    assert jff.get(5)["frozen"] and jff.get(5)["minimized"]
+    assert plays.close("phone", it, wait=0.5)
+    assert not jff.views and plays.running_games([it]) == set()
+
+
+def test_two_windows_of_a_frozen_game_thaw_once(world):
+    jff, plays, _ = world
+    closing(jff)
+    jff.open(5, "steam_app_620")
+    jff.open(6, "steam_app_620")
+    for view in jff.views:
+        view["frozen"] = True
+
+    def toggle(number):  # one process
+        for view in jff.views:
+            view["frozen"] = not view["frozen"]
+
+    jff.toggle_freeze = toggle
+    assert plays.close("phone", game(command=STEAM, steam_id=620), wait=0.5)
+    assert not jff.views
+
+
+def test_a_game_that_does_not_listen_is_forced(world, monkeypatch):
+    jff, plays, _ = world
+    closing(jff, listens=False)
+    it, ended = game(command=STEAM, steam_id=620), []
+    jff.open(4, "steam")
+    jff.open(5, "steam_app_620")
+    assert not plays.close("phone", it, wait=0.2)
+
+    def end(pids):
+        ended.extend(pids)
+        jff.views = [v for v in jff.views if v["id"] != 5]
+
+    monkeypatch.setattr(gp, "processes", lambda marks: iter([77] if marks == ["SteamGameId=620"] else []))
+    monkeypatch.setattr(gp, "end", end)
+    assert plays.close("phone", it, force=True, wait=0.5)
+    assert ended == [77] and [v["id"] for v in jff.views] == [4]
+
+
+def test_a_game_on_another_phone_stays(world):
+    jff, plays, _ = world
+    closing(jff)
+    it = game()
+    plays.enter("phone", it, 1280, 720)
+    jff.open(5)
+    with pytest.raises(JffError):
+        plays.close("other", it, wait=0.1)
+    assert jff.views
+
+
+def test_ends_a_process_that_ignores_it():
+    import os
+    import subprocess
+
+    marked = {**os.environ, "SteamGameId": "987654"}
+    code = "import signal,time; signal.signal(15, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
+    child = subprocess.Popen([sys.executable, "-c", code], env=marked, stdout=subprocess.PIPE)
+    child.stdout.readline()
+    assert list(gp.processes(["SteamGameId=987654"])) == [child.pid]
+    assert gp.end([child.pid, os.getpid(), 1], wait=0.2) == 1
+    assert child.wait(5) == -9
+
+
+def test_whose_window_it_is(monkeypatch):
+    assert gp.owners({"pid": 1}) == [] and gp.owners({}) == []
+    monkeypatch.setattr(gp, "is_x11_bridge", lambda pid: pid == 9)
+    assert gp.owners({"pid": 5}) == [5]
+    monkeypatch.setattr(gp, "x11_pids_of_window", lambda *a: [7])
+    assert gp.owners({"pid": 9, "app_id": "a"}) == [7]
+    monkeypatch.setattr(gp, "x11_pids_of_window", lambda *a: [7, 8])
+    assert gp.owners({"pid": 9, "app_id": "a"}) == []

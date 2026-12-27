@@ -1548,6 +1548,24 @@ async def api_games():
     return jsonify(await asyncio.get_running_loop().run_in_executor(None, read))
 
 
+@app.route("/api/games/<number>/close", methods=["POST"])
+async def api_game_close(number):
+    """Close a game, `{"force": true}` and the reply as for `/api/windows/<id>/close`."""
+    device, force = g.device, await force_wanted()
+
+    def close():
+        game = installed_games.get(number)
+        if game is None:
+            raise JffError("this game is not installed any more")
+        return game_plays.close(device["id"], game, force)
+
+    try:
+        closed = await asyncio.get_running_loop().run_in_executor(None, close)
+    except JffError as e:
+        return jsonify({"error": str(e)}), 409
+    return jsonify({"closed": closed})
+
+
 @app.route("/api/games/<number>/cover")
 async def api_game_cover(number):
     loop = asyncio.get_running_loop()
@@ -2324,6 +2342,36 @@ async def api_window_focus(view_id):
     except JffError as e:
         return jsonify({"error": str(e)}), 409
     return jsonify({"status": "focused", "id": view_id})
+
+
+async def force_wanted():
+    data = await request.get_json(silent=True)
+    return isinstance(data, dict) and data.get("force") is True
+
+
+@app.route("/api/windows/<int:view_id>/close", methods=["POST"])
+async def api_window_close(view_id):
+    """Close a window, a frozen one runs again for that. `{"force": true}` ends its process.
+    `{"closed": false}`: it is still there, it may ask something first."""
+    device, force = g.device, await force_wanted()
+
+    def find():
+        view = next((v for v in jff.windows() if v["id"] == view_id), None)
+        if view is None:
+            return None
+        if not window_allowed_for_device(view, device):
+            raise JffError("window output is not allowed for this device")
+        if security.is_private(view.get("app_id") or "", PRIVATE_APPS):
+            raise JffError("this window is private")
+        return view
+
+    try:
+        closed = await asyncio.get_running_loop().run_in_executor(
+            None, game_play.close_window, jff, find, force
+        )
+    except JffError as e:
+        return jsonify({"error": str(e)}), 409
+    return jsonify({"closed": closed})
 
 
 @app.websocket("/ws/windows")

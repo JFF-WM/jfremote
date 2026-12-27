@@ -9,13 +9,15 @@ import asyncio
 import json
 import os
 import re
+import select
 import shlex
+import signal
 import threading
 import time
 from pathlib import Path
 
 from jff_ipc import JffError, create_output
-from jfremote_audio import X11Error
+from jfremote_audio import X11Error, is_x11_bridge, x11_pids_of_window
 
 MARK = "JFREMOTE_GAME"
 SIDE_MIN, SIDE_MAX = 320, 3840
@@ -26,6 +28,8 @@ OPEN_S = 60.0  # the same before its first window: Steam syncs the saves first
 START_S = 240.0  # processes, but no window
 ADOPT_S = 12.0  # an app that runs already opens the new window itself, without the mark
 MAIN_S = 15.0  # after its last new window a game knows how big it is
+CLOSE_S = 5.0  # a game may save before it goes, or ask something
+KILL_S = 2.0  # between asking a process to end and ending it
 FREEZE_TRIES = 5  # an X11 window can be frozen once the X server knows it has the keyboard
 
 # what the Protons that can do HDR look at, it only works without X11
@@ -59,14 +63,20 @@ class Play:
         self.freeze = not self.desk
         self.main = []  # holds the monitor as the main one for X11 games while they start
         self.new_window = None  # when the last one came
+        self.closing = False  # the phone asked for it
 
     @property
     def marks(self):
-        marks = [f"{MARK}={self.game.id}"]
-        link = next((part for part in self.game.command if "steam://rungameid/" in part), None)
-        if link:  # a Steam that runs already starts the game itself, with this
-            marks.append(f"SteamGameId={link.rsplit('/', 1)[1]}")
-        return marks
+        return marks_of(self.game)
+
+
+def marks_of(game):
+    """What the processes of a game have in their environment, the surest last."""
+    marks = [f"{MARK}={game.id}"]
+    link = next((part for part in game.command if "steam://rungameid/" in part), None)
+    if link:  # a Steam that runs already starts the game itself, with this
+        marks.append(f"SteamGameId={link.rsplit('/', 1)[1]}")
+    return marks
 
 
 def same_app(application, app_id):
@@ -78,17 +88,91 @@ def same_app(application, app_id):
     )
 
 
-def running(marks, proc=Path("/proc")):
-    """Whether a process has one of `marks` in its environment."""
+def processes(marks, proc=Path("/proc")):
+    """The processes that have one of `marks` in their environment."""
     wanted = {mark.encode() for mark in marks}
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
         try:
             if not wanted.isdisjoint((entry / "environ").read_bytes().split(b"\0")):
-                return True
+                yield int(entry.name)
         except OSError:
             continue  # somebody else's, or gone
+
+
+def running(marks, proc=Path("/proc")):
+    return next(processes(marks, proc), None) is not None
+
+
+def owners(view):
+    """The processes of a window, none when it is not certain whose it is."""
+    pid = view.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return []
+    if not is_x11_bridge(pid):
+        return [pid]
+    found = x11_pids_of_window(pid, view.get("app_id") or "", view.get("title") or "")
+    return found if len(found) == 1 else []
+
+
+def end(pids, wait=KILL_S):
+    """Ends processes, the hard way when asking does not do it. A launcher stays."""
+    fds = []
+    for pid in pids:
+        try:
+            fd = os.pidfd_open(pid)  # the number may be another's by the time it is used
+        except OSError:
+            continue
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            name = ""
+        if pid <= 1 or pid == os.getpid() or not name or SHARED.match(name):
+            os.close(fd)
+            continue
+        fds.append(fd)
+    for sign in (signal.SIGTERM, signal.SIGKILL):
+        for fd in fds:
+            try:
+                signal.pidfd_send_signal(fd, sign)
+            except OSError:
+                pass  # gone already
+        until = time.monotonic() + wait
+        while sign == signal.SIGTERM and fds and time.monotonic() < until:
+            if len(select.select(fds, [], [], 0)[0]) == len(fds):
+                break
+            time.sleep(0.05)
+    for fd in fds:
+        os.close(fd)
+    return len(fds)
+
+
+def ask_to_close(jff, view):
+    """A frozen app hears nothing, so it runs again first. It stays minimized."""
+    # looked up again: another window of the same app may have thawed it just now
+    view = next((v for v in jff.windows() if v["id"] == view["id"]), None)
+    if view is None:
+        return
+    if view.get("frozen"):
+        jff.toggle_freeze(view["id"])
+    jff.close(view["id"])
+
+
+def close_window(jff, find, force=False, wait=CLOSE_S):
+    """Closes the window `find()` gives until it gives None. Returns whether it is gone. Blocking."""
+    view = find()
+    if view is None:
+        return True
+    if force:
+        end(owners(view))
+    else:
+        ask_to_close(jff, view)
+    until = time.monotonic() + wait
+    while time.monotonic() < until:
+        if find() is None:
+            return True
+        time.sleep(0.1)
     return False
 
 
@@ -237,6 +321,43 @@ class GamePlays:
                 self._cancel(play.phone)
                 self._leave(play)
 
+    def close(self, phone, game, force=False, wait=CLOSE_S):
+        """Closes a game, whether the phone plays it or left it. Returns whether it is gone, a game
+        may ask something first or not listen: `force` ends its processes then."""
+        with self._lock:
+            if any(p.game.id == game.id and p.phone != phone for p in self._plays.values()):
+                raise JffError("this game is on another phone")
+            play = self._plays.get(phone)
+            play = play if play is not None and play.game.id == game.id else None
+            marks = marks_of(game)[-1:]
+            views = self._windows_of(game, play)
+            if play:
+                play.closing = True
+            if force:
+                pids = set(processes(marks))
+                end(pids or {pid for view in views for pid in owners(view)})
+            else:
+                for view in views:
+                    ask_to_close(self._jff, view)
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            if not self._windows_of(game, play) and (views or not self._alive(marks)):
+                return True
+            time.sleep(0.1)
+        if play:
+            play.closing = False
+        return False
+
+    def _windows_of(self, game, play):
+        """Its windows, a launcher that opened it is none of them."""
+        views = self._jff.windows()
+        ids = {view["id"] for view in self._known(game, views)} | (play.windows if play else set())
+        return [
+            view
+            for view in views
+            if view["id"] in ids and not SHARED.match(view.get("app_id") or "")
+        ]
+
     def shutdown(self):
         with self._lock:
             for play in list(self._plays.values()):
@@ -284,6 +405,8 @@ class GamePlays:
         """Why there will be no window any more, None while there may be one."""
         self._look(play)
         now = time.monotonic()
+        if play.closing and now - play.shown > 1.0:
+            return ""
         started = play.own or play.windows
         if now - play.alive > (QUIET_S if started else OPEN_S):
             return "" if started else f"{play.game.name} did not start"
