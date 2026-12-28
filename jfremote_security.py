@@ -67,7 +67,7 @@ COOKIE_SECONDS = 400 * 24 * 3600
 # what can be typed: no letters that look like digits
 CODE_LETTERS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-PAIR_SECONDS = 120  # how long a pairing code lives
+PAIR_SECONDS = 300  # how long a pairing code lives
 PAIR_MAX_WRONG_CODES = 3  # wrong codes before the open pairing is closed
 FAIL_LIMIT = 5  # failed attempts from one address ...
 FAIL_WINDOW = 60  # ... within this many seconds lock that address out ...
@@ -169,6 +169,70 @@ def interface_addresses():
         except OSError:
             pass
     return found
+
+
+def own_networks():
+    """[{"name": "wlan0", "network": "192.168.1.0/24"}] this PC is in, the ones of containers and VPNs left out."""
+    try:
+        import netifaces
+    except ImportError:
+        return []
+    found = []
+    for name in netifaces.interfaces():
+        if name.startswith(("docker", "br-", "virbr", "veth")) or any(
+            bad in name.lower() for bad in ("tun", "tap", "vpn")
+        ):
+            continue
+        for link in netifaces.ifaddresses(name).get(netifaces.AF_INET, []):
+            mask = link.get("netmask") or link.get("mask") or "255.255.255.0"
+            networks = parse_networks(f"{link.get('addr')}/{str(mask).split('/')[-1]}")
+            if networks and not networks[0].startswith("127."):
+                found.append({"name": name, "network": networks[0]})
+    return found
+
+
+def parse_networks(value):
+    """Networks (`192.168.1.0/24`) or single addresses, one or a list, as the networks they stand for.
+
+    What cannot be read is left out: a mistake lets nobody in. So is a network of every address.
+    """
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    found = []
+    for word in value:
+        try:
+            network = ipaddress.ip_network(str(word).strip(), strict=False)
+        except ValueError:
+            continue
+        if network.prefixlen and str(network) not in found:
+            found.append(str(network))
+    return found
+
+
+def networks_path():
+    return state_dir() / "networks.json"
+
+
+def allowed_networks(ini):
+    """The networks phones may connect from: those chosen in the panel, else the ini's `local_network_range`."""
+    try:
+        return parse_networks(json.loads(networks_path().read_text())["networks"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return parse_networks(ini.get("local_network_range"))
+
+
+def save_networks(networks):
+    _write_private(networks_path(), json.dumps({"networks": networks}).encode())
+
+
+def in_networks(ip, networks):
+    try:
+        address = ipaddress.ip_address(ip)
+    except (TypeError, ValueError):
+        return False
+    return any(address in ipaddress.ip_network(network) for network in networks)
 
 
 def resolve_bind(value):
@@ -339,7 +403,7 @@ def clean_name(name):
 
 
 class PairingClosed(Exception):
-    """Nobody ran `jfremote pair`, or its two minutes are over."""
+    """Nobody ran `jfremote pair`, or its time is over."""
 
 
 class PairingRejected(Exception):
@@ -1011,19 +1075,14 @@ def _default_host(ini):
     bind = str(ini.get("bind_address") or "").strip()
     if bind:
         return resolve_bind(bind), []
-    wanted = ini.get("local_network_range")
+    wanted = allowed_networks(ini)
     candidates = [
         ip
         for name, ip in interface_addresses()
         if not any(bad in name.lower() for bad in ("tun", "tap", "vpn"))
     ]
-    if isinstance(wanted, str) and wanted:
-        try:
-            network = ipaddress.ip_network(wanted, strict=False)
-            inside = [ip for ip in candidates if ipaddress.ip_address(ip) in network]
-            candidates = inside + [ip for ip in candidates if ip not in inside]
-        except ValueError:
-            pass
+    inside = [ip for ip in candidates if in_networks(ip, wanted)]
+    candidates = inside + [ip for ip in candidates if ip not in inside]
     return (candidates[0] if candidates else None), candidates[1:]
 
 
@@ -1308,7 +1367,7 @@ def cli_main(argv, ini_paths=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     pair = sub.add_parser(
-        "pair", help="show a QR code that pairs one phone (valid for 2 minutes)"
+        "pair", help="show a QR code that pairs one phone (valid for 5 minutes)"
     )
     pair.add_argument(
         "--view-only", action="store_true", help="the phone may only see the windows"
