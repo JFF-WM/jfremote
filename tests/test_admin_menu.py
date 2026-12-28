@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import socket
 import sys
 import time
 from pathlib import Path
@@ -97,3 +98,19 @@ def test_a_browser_is_paired_with_the_menu(site):
     assert status == 200
     status, done = call(site, "GET", "/api/pair")
     assert (done["state"], done["device"]["menu"]) == ("paired", True)
+
+
+def test_a_second_server_leaves_the_link_of_the_first(site):
+    async def go():
+        with socket.create_server(("127.0.0.1", 0)) as first:
+            site.port = first.getsockname()[1]
+            await admin.run(site, asyncio.Event())
+
+    link = sec.admin_info_path()
+    link.write_text(json.dumps({"pid": 1, "url": "http://127.0.0.1:5001/"}))
+    asyncio.run(go())
+    site.remove_info()
+    assert json.loads(link.read_text())["pid"] == 1
+    site.write_info()
+    site.remove_info()
+    assert not link.exists()

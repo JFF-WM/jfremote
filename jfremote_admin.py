@@ -27,6 +27,7 @@ import time
 from quart import Quart, Response, jsonify, request
 
 import jfremote_security as security
+from jfremote_service import answers
 
 COOKIE = "jfadmin"
 MAX_SESSIONS = 8
@@ -116,9 +117,11 @@ class AdminSite:
         security._write_private(security.admin_info_path(), json.dumps(info).encode())
 
     def remove_info(self):
+        path = security.admin_info_path()
         try:
-            security.admin_info_path().unlink()
-        except FileNotFoundError:
+            if json.loads(path.read_text())["pid"] == os.getpid():  # else another server's
+                path.unlink()
+        except (OSError, ValueError, KeyError, TypeError):
             pass
 
     def rotate(self):
@@ -443,6 +446,17 @@ class AdminSite:
                 return jsonify({"error": str(e)}), 400
             return jsonify({"private_apps": updated})
 
+        @app.route("/api/networks", methods=["POST"])
+        async def networks():
+            if self.control is None:
+                return jsonify({"error": "control bridge unavailable"}), 503
+            data = await request.get_json(silent=True)
+            try:
+                wanted = data["networks"]
+                return jsonify({"networks": self.control.set_networks(wanted)})
+            except (KeyError, TypeError, ValueError) as e:
+                return jsonify({"error": str(e)}), 400
+
         @app.route("/api/lockouts/clear", methods=["POST"])
         async def clear_lockouts():
             if self.control is None:
@@ -515,6 +529,9 @@ async def run(site, stop):
     from hypercorn.asyncio import serve
     from hypercorn.config import Config
 
+    if answers(site.port):
+        print(f"admin page: 127.0.0.1:{site.port} is taken, the page is off")
+        return
     config = Config()
     config.bind = [f"127.0.0.1:{site.port}"]
     site.write_info()

@@ -6,9 +6,16 @@ if __name__ == "__main__" and len(sys.argv) > 1:
 
     sys.exit(cli_main(sys.argv[1:]))
 
+if __name__ == "__main__":
+    # a second one would get in the way of the first before it finds the port taken
+    from jfremote_security import DEFAULT_PORT
+    from jfremote_service import answers
+
+    if answers(DEFAULT_PORT):
+        sys.exit(f"jfremote already runs (port {DEFAULT_PORT} is taken)")
+
 import asyncio
 import base64
-import ipaddress
 import json
 import math
 import os
@@ -907,19 +914,20 @@ def get_local_network_range():
     return f"{network_address}/{cidr_prefix}"
 
 
-if not local_network_range:
-    local_network_range = get_local_network_range()
-
-# You can allow more than one range. Use the list format: [local_network_range, "192.168.1.0/24"]
-ALLOWED_IP_RANGES = [local_network_range] if local_network_range else []
+# the panel can change them while jfremote runs (/api/networks of the admin page)
+ALLOWED_IP_RANGES = security.allowed_networks(INI)
+if not ALLOWED_IP_RANGES and not local_network_range and not security.networks_path().exists():
+    ALLOWED_IP_RANGES = security.parse_networks(get_local_network_range())
 if not ALLOWED_IP_RANGES:
     print(
-        "Warning: this PC's network could not be found, so no phone is let in"
+        "Warning: no network is allowed, so no phone is let in"
         + (" except over Bluetooth" if BLUETOOTH else "")
         + ": set local_network_range in config.ini"
     )
 
-# Check if IP is within allowed range
+# who was turned away because of its network, and when: the last ones, for the panel
+REFUSED_KEPT = 10
+refused_ips = {}
 
 
 def ip_in_allowed_range(ip):
@@ -927,13 +935,13 @@ def ip_in_allowed_range(ip):
     # (jfremote_bluetooth.source_ip), which the network never delivers
     if BLUETOOTH and bluetooth.in_bluetooth_range(ip):
         return True
-    try:
-        return any(
-            ipaddress.ip_address(ip) in ipaddress.ip_network(range)
-            for range in ALLOWED_IP_RANGES
-        )
-    except ValueError:
-        return False  # an address or a range that cannot be read is never allowed
+    if security.in_networks(ip, ALLOWED_IP_RANGES):
+        return True
+    refused_ips.pop(ip, None)
+    refused_ips[ip] = time.time()
+    if len(refused_ips) > REFUSED_KEPT:
+        refused_ips.pop(next(iter(refused_ips)))
+    return False
 
 
 def get_domain_name(url):
@@ -2126,6 +2134,21 @@ class ServerControl:
             raise ValueError("action must be add or remove")
         return list(PRIVATE_APPS)
 
+    def set_networks(self, wanted):
+        """The networks phones may connect from. Phones that are in none of them any more are cut off."""
+        networks = security.parse_networks(wanted)
+        if not isinstance(wanted, list) or len(networks) != len(set(wanted)):
+            raise ValueError("not a network: write it like 192.168.1.0/24")
+        security.save_networks(networks)
+        ALLOWED_IP_RANGES[:] = networks
+        security.log_event(f"admin allowed networks={','.join(networks) or 'none'}")
+        for ip in [ip for ip in refused_ips if security.in_networks(ip, networks)]:
+            refused_ips.pop(ip, None)
+        for session in self.active_sessions():
+            if not ip_in_allowed_range(session["ip"]):
+                self.kick_session(session["id"])
+        return list(networks)
+
     def set_cursor_size_value(self, size):
         set_temporary_cursor_size(size)
         return TEMPORARY_CURSOR_SIZE
@@ -2203,6 +2226,9 @@ class ServerControl:
                 "max_links": bluetooth_service.max_links if bluetooth_service else 0,
             },
             "private_apps": list(PRIVATE_APPS),
+            "networks": list(ALLOWED_IP_RANGES),
+            "own_networks": security.own_networks(),
+            "refused": [{"ip": ip, "at": at} for ip, at in reversed(list(refused_ips.items()))],
             "cursor_size": TEMPORARY_CURSOR_SIZE,
             "locked_ips": attempts.locked_ips(),
         }
