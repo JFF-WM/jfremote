@@ -67,20 +67,22 @@ class Primary:
         self._conn.close()
 
 
-def primaries(output, displays=None):
-    """A `Primary` for every X server that shows the monitor `output`. Blocking."""
-    displays = x11_displays() if displays is None else displays
+def primaries(output, need=None, displays=None):
+    """A `Primary` for every X server that shows the monitor `output`. Waits a little for the first,
+    and for the one of `need`. Blocking."""
+    displays = list(x11_displays() if displays is None else displays)
     found = []
     end = time.monotonic() + READY_S
-    while displays and not found and time.monotonic() < end:
-        for display in displays:
+    while displays and (not found or need in displays) and time.monotonic() < end:
+        for display in list(displays):
             conn = None
             try:
                 conn = X11Conn(display)
                 found.append(Primary(conn, output))
+                displays.remove(display)
             except (OSError, X11Error, struct.error):
                 if conn is not None:
                     conn.close()
-        if not found:
+        if not found or need in displays:
             time.sleep(0.05)
     return found

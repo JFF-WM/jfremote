@@ -3,6 +3,10 @@
 The game is started with a mark in its environment, and jff opens every window of the programs that
 have it on that monitor (`open-on`): the launcher first, then the game. The phone sees the window in
 front. A phone that leaves finds the game again: until then it is minimized on the PC, and frozen.
+
+With a jff that has seats the game also gets a mouse and keyboard of its own (`player_seat`). A Steam
+that runs already starts an X11 game on those of the PC, unless its launch options are
+`jff msg run-on-seat auto %command%`.
 """
 
 import asyncio
@@ -18,6 +22,7 @@ from pathlib import Path
 
 from jff_ipc import JffError, create_output
 from jfremote_audio import X11Error, is_x11_bridge, x11_pids_of_window
+from player_seat import SeatInput, free_seat, x_display
 
 MARK = "JFREMOTE_GAME"
 SIDE_MIN, SIDE_MAX = 320, 3840
@@ -64,6 +69,8 @@ class Play:
         self.main = []  # holds the monitor as the main one for X11 games while they start
         self.new_window = None  # when the last one came
         self.closing = False  # the phone asked for it
+        self.seat = None  # the one its programs are started on
+        self.on_seat = False  # the window in front is on it
 
     @property
     def marks(self):
@@ -190,6 +197,7 @@ class GamePlays:
         self._plays = {}  # phone -> Play
         self._timers = {}
         self._left = {}  # game id -> its windows, after the phone left
+        self._hands = {}  # seat -> its input
 
     def start(self):
         """Take away the monitors and sound outputs an earlier run left."""
@@ -211,6 +219,13 @@ class GamePlays:
         """The index of the output a window's sound belongs on, None for the PC's own."""
         play = self._plays.get(phone)
         return play.sink[1] if play and play.sink and view_id in play.windows else None
+
+    def hand(self, phone):
+        """The mouse and keyboard of the game a phone plays, None when those are the PC's."""
+        play = self._plays.get(phone)
+        if play is None or not play.users or not play.on_seat:
+            return None
+        return self._hands.setdefault(play.seat, SeatInput(self._jff, play.seat))
 
     def running_games(self, games):
         """The ids of the `games` that have a window."""
@@ -247,21 +262,52 @@ class GamePlays:
                 if scale != 1:
                     self._try(f"output-scale {play.output} {scale:g}")
                 self.measure(play)
+                there = self._jff.windows()
+                views = self._known(game, there)
+                play.seat = self._seat(play, there, views)
                 for mark in play.marks:
-                    self._jff.request(f"open-on {play.output} {mark}")
-                views = self._known(game, self._jff.windows())
+                    self._mark(play, mark)
                 for view in reversed(views):  # the one in front last
                     self._bring(play, view)
                 if not views and game.command:
+                    display = self._x_display(play)
                     # it opens as big as the main monitor, and may stay that big
-                    play.main = self._main(play.output) if self._main else []
-                    self._launch(play)
+                    play.main = self._main(play.output, display) if self._main else []
+                    self._launch(play, display)
             except JffError as err:
                 self._leave(play)
                 if "not a window id" in str(err):  # how an older jff refuses `open-on`
                     raise JffError("this needs a newer jff (open-on)") from err
                 raise
             return play
+
+    def _seat(self, play, there, views):
+        """The seat for a game: the one it is on, or one nobody has. None with an older jff."""
+        if play.desk or not all("seat" in view for view in there):
+            return None
+        mine = next((view["seat"] for view in views if view["seat"]), None)
+        taken = {view["seat"] for view in there} | {p.seat for p in self._plays.values()}
+        return mine or free_seat(taken)
+
+    def _mark(self, play, mark):
+        if play.seat:
+            try:
+                self._jff.request(f"open-on {play.output} {mark} seat={play.seat}")
+                return
+            except JffError as err:
+                print(f"play: no seat: {err}")
+                play.seat = None  # a jff without them
+        self._jff.request(f"open-on {play.output} {mark}")
+
+    def _x_display(self, play):
+        """The X server of its seat, for a game that is started here and not by a Steam that runs."""
+        if not play.seat or len(play.marks) > 1:
+            return None
+        try:
+            return x_display(self._jff, play.seat)
+        except JffError as err:
+            print(f"play: no X server for {play.seat}: {err}")
+            return None
 
     def _make_monitor(self, play):
         made = create_output(self._jff, *play.size, play.fps, play.hdr_wanted)
@@ -387,8 +433,11 @@ class GamePlays:
                 self._arrange(play, view)
         if views:
             play.alive = play.shown = time.monotonic()
-        # jff lists the window used last first
-        return next((view for view in views if view.get("focused")), views[0] if views else None)
+        # jff lists the window used last first. One on the seat of the game has the player's focus
+        seated = [view for view in views if play.seat and view.get("seat") == play.seat]
+        first = seated or [view for view in views if view.get("focused")] or views
+        play.on_seat = bool(seated)
+        return first[0] if first else None
 
     def _hold_main(self, play):
         """The focus of the PC changes the main monitor, so it is set again until the game is up."""
@@ -436,9 +485,12 @@ class GamePlays:
             self._left.pop(game.id, None)
         return found
 
-    def _launch(self, play):
+    def _launch(self, play, display=None):
         game = play.game
         env = [f"{MARK}={game.id}"]
+        if play.seat and len(play.marks) == 1:
+            env.append(f"JFF_SEAT={play.seat}")
+            env += [f"DISPLAY={display}"] if display else []
         if play.hdr:
             env += [*HDR_ENV, f"WAYLANDDRV_PRIMARY_MONITOR={play.output}"]
         if play.sink:
@@ -450,10 +502,14 @@ class GamePlays:
 
     def _bring(self, play, view):
         number = view["id"]
+        # its player has the focus on their seat: whoever is at the PC gets theirs back
+        before = self._jff.focused() if view.get("seat") else None
         if view.get("minimized"):
             self._jff.unminimize(number)
         self._jff.focus(number)  # also thaws it
         self._jff.request(f"move-to-monitor {play.output} {number}")
+        if before and before["id"] != number:
+            self._try(f"focus {before['id']}")
 
     def _arrange(self, play, view):
         """A window that is new on the monitor."""
@@ -478,7 +534,8 @@ class GamePlays:
         except JffError as err:
             print(f"play: {err}")
             views = []
-        front = next((v for v in views if v.get("focused")), views[0] if views else None)
+        seated = [v for v in views if v.get("seat")]
+        front = next(iter(seated or [v for v in views if v.get("focused")] or views), None)
         if front and play.freeze and not SHARED.match(front.get("app_id") or ""):
             self._freeze(front)
         for view in views:
@@ -501,7 +558,7 @@ class GamePlays:
     def _freeze(self, view):
         for _ in range(FREEZE_TRIES):
             try:
-                if not view.get("focused"):
+                if not view.get("focused") and not view.get("seat"):
                     self._jff.focus(view["id"])
                 self._jff.toggle_freeze(view["id"])
                 return
@@ -555,14 +612,19 @@ class GamePlays:
             print(f"play: could not write {self._file}: {err}")
 
 
-async def tell_cursor(jff, send, pool=None):
+async def tell_cursor(jff, send, pool=None, hand=lambda: None):
     """Sends `{"cursor": ...}`, jff's `cursor-image`, whenever the cursor changes, null while the game shows
-    none. Ends by itself with a jff that has no `cursor-image`."""
-    known = ""
+    none. `hand()` is the input of the game, whose cursor it is then. Ends by itself with a jff that has
+    no `cursor-image`."""
+    known, whose = "", None
     while True:
+        seat = hand()
+        if seat is not whose:
+            known, whose = "", seat
+        line = f"seat {seat.name} cursor-image" if seat else "cursor-image"
         try:
             now = await asyncio.get_running_loop().run_in_executor(
-                pool, jff.request, f"cursor-image {known}".strip()
+                pool, jff.request, f"{line} {known}".strip()
             )
         except JffError as err:
             if "unknown command" in str(err):

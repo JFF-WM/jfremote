@@ -19,14 +19,20 @@ from jff_ipc import JffError  # noqa: E402
 class FakeJff:
     def __init__(self):
         self.views, self.log, self.monitors, self.made, self.old = [], [], ["DP-1"], 0, False
+        self.seats = False
 
-    def open(self, number, app_id="game", output="TRANSIENT-0", width=1280, height=720):
+    def open(self, number, app_id="game", output="TRANSIENT-0", width=1280, height=720, seat=None):
         self.views.insert(0, {
+            **({"seat": seat} if self.seats else {}),
             "id": number, "app_id": app_id, "title": app_id, "output": output, "width": width,
             "height": height, "minimized": False, "fullscreen": False, "sticky": False,
             "maximized": False, "frozen": False, "focused": False,
         })  # fmt: skip
-        self.focus(number)
+        if not seat:
+            self.focus(number)
+
+    def focused(self):
+        return next((dict(v) for v in self.views if v["focused"]), None)
 
     def get(self, number):
         return next(v for v in self.views if v["id"] == number)
@@ -53,11 +59,17 @@ class FakeJff:
 
     def toggle_freeze(self, number):
         self.log.append(f"freeze {number}")
-        self.get(number)["frozen"] = True
+        self.get(number)["frozen"] = not self.get(number)["frozen"]
 
     def request(self, line):
-        self.log.append(line)
         word, *args = line.split()
+        if "seat" in line and not self.seats:
+            raise JffError("open-on takes MONITOR and NAME=VALUE or off")
+        self.log.append(line)
+        if word == "seat":
+            return {"ok": True, "display": ":7"}
+        if word == "focus":
+            self.focus(int(args[0]))
         if line.startswith("output create"):
             if "hdr=" in line and self.old:
                 raise JffError(f'"{args[1]} {args[2]}" is not a size, use 1920x1080')
@@ -82,6 +94,13 @@ class FakeJff:
 
 def game(key="a", command=("run", "it now"), **more):
     return Game(key=key, name=key.upper(), store="PC", command=list(command), **more)
+
+
+@pytest.fixture
+def seated(world, monkeypatch):
+    world[0].seats = True
+    monkeypatch.setattr(gp, "x_display", lambda jff, seat: jff.request(f"seat {seat} x11")["display"])
+    return world
 
 
 STEAM = ("steam", "steam://rungameid/620")
@@ -388,7 +407,7 @@ class FakeMain:
 def test_the_monitor_is_the_main_one_until_the_game_is_up(tmp_path, monkeypatch):
     jff = FakeJff()
 
-    def main(output):
+    def main(output, display):
         jff.log.append(f"main {output}")
         return [FakeMain(jff.log)]
 
@@ -413,7 +432,7 @@ def test_a_game_starts_without_an_x_server(tmp_path):
 
     jff = FakeJff()
     plays = gp.GamePlays(
-        jff, tmp_path / "plays.json", main=lambda output: primaries(output, displays=[])
+        jff, tmp_path / "plays.json", main=lambda output, need: primaries(output, displays=[])
     )
     plays.enter("phone", game(), 2400, 1080)
     assert jff.log[-1].startswith("spawn-sh")
@@ -527,3 +546,98 @@ def test_whose_window_it_is(monkeypatch):
     assert gp.owners({"pid": 9, "app_id": "a"}) == [7]
     monkeypatch.setattr(gp, "x11_pids_of_window", lambda *a: [7, 8])
     assert gp.owners({"pid": 9, "app_id": "a"}) == []
+
+
+def test_a_game_gets_a_seat_of_its_own(seated):
+    jff, plays, _ = seated
+    jff.open(1, output="DP-1")
+    it = game()
+    play = plays.enter("phone", it, 1280, 720)
+    assert f"open-on TRANSIENT-0 JFREMOTE_GAME={it.id} seat=player1" in jff.log
+    assert jff.log[-1] == (
+        f"spawn-sh env JFREMOTE_GAME={it.id} JFF_SEAT=player1 DISPLAY=:7 run 'it now'"
+    )
+    assert plays.hand("phone") is None  # no window yet: a launcher may be on the PC's
+    jff.open(5, seat="player1")
+    jff.open(6, app_id="launcher")  # has the focus of the PC
+    assert plays.front(play)["id"] == 5
+    assert plays.hand("phone").name == "player1"
+    assert plays.hand("phone") is plays.hand("phone")
+    plays.release(play)
+    assert plays.hand("phone") is None
+
+
+def test_two_phones_have_two_seats_and_a_game_keeps_its_own(seated):
+    jff, plays, _ = seated
+    first = plays.enter("a", game("a"), 1280, 720)
+    second = plays.enter("b", game("b"), 1280, 720)
+    assert (first.seat, second.seat) == ("player1", "player2")
+    jff.open(5, seat="player1", output=first.output)
+    jff.open(6, seat="player2", output=second.output)
+    plays.front(first)
+    plays.leave(first)
+    assert plays.enter("c", game("c"), 1280, 720).seat == "player3"  # the first still runs
+    assert plays.enter("a", game("a"), 1280, 720).seat == "player1"
+
+
+def test_coming_back_leaves_the_focus_of_the_pc_alone(seated):
+    jff, plays, _ = seated
+    jff.open(1, output="DP-1")
+    play = plays.enter("phone", game(), 1280, 720)
+    jff.open(5, seat="player1")
+    plays.front(play)
+    plays.leave(play)
+    assert jff.get(5)["frozen"] and jff.get(5)["minimized"] and jff.focused()["id"] == 1
+    play = plays.enter("phone", game(), 1280, 720)
+    view = jff.get(5)
+    assert not view["frozen"] and not view["minimized"] and view["output"] == play.output
+    assert jff.focused()["id"] == 1
+
+
+def test_a_running_steam_gives_the_seat_through_the_mark(seated):
+    jff, plays, _ = seated
+    play = plays.enter("phone", game(command=STEAM, steam_id="620"), 1280, 720)
+    assert "open-on TRANSIENT-0 SteamGameId=620 seat=player1" in jff.log
+    assert "JFF_SEAT" not in jff.log[-1] and "DISPLAY" not in jff.log[-1]
+    jff.open(5, app_id="steam_app_620")  # without the launch option
+    assert plays.front(play)["id"] == 5 and plays.hand("phone") is None
+
+
+def test_an_older_jff_has_no_seats(world):
+    jff, plays, _ = world
+    play = plays.enter("phone", game(), 1280, 720)
+    jff.open(5)
+    plays.front(play)
+    assert play.seat is None and plays.hand("phone") is None and "JFF_SEAT" not in jff.log[-1]
+
+
+def test_the_cursor_is_that_of_the_game(monkeypatch):
+    monkeypatch.setattr(gp, "CURSOR_S", 0)
+    asked, sent = [], []
+
+    class Hand:
+        name = "player1"
+
+    hands = [None, None, *[Hand()] * 2]
+
+    class Jff:
+        def request(self, line):
+            asked.append(line)
+            return {"number": len(asked), "hidden": True}
+
+    async def send(message):
+        sent.append(message)
+        if len(sent) == 4:
+            raise asyncio.CancelledError
+
+    async def go():
+        hand = iter(hands)
+        try:
+            await gp.tell_cursor(Jff(), send, hand=lambda: next(hand))
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(go())
+    assert asked == [
+        "cursor-image", "cursor-image 1", "seat player1 cursor-image", "seat player1 cursor-image 3",
+    ]  # fmt: skip

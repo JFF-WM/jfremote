@@ -57,6 +57,7 @@ import notes_sync
 import jfremote_security as security
 import jff_theme
 import phone_screen
+import player_seat
 import virtual_touch
 import web_screen
 import x11_primary
@@ -2932,7 +2933,11 @@ async def play_game(number):
     listener = asyncio.ensure_future(listen())
     cursor = None
     if args.get("cursor") == "1":
-        cursor = asyncio.ensure_future(game_play.tell_cursor(jff, send))
+        cursor = asyncio.ensure_future(
+            game_play.tell_cursor(
+                jff, send, hand=lambda: game_plays.hand(device["id"])
+            )
+        )
     sid = server_control.register_session(
         device, "game", address, detail=play.game.name
     )
@@ -3663,7 +3668,10 @@ async def handle_client():
     # what this phone asked of the monitors is held until this socket closes
     g.scale_session = uuid.uuid4().hex
     g.touch = virtual_touch.TouchSession()
-    g.held = web_screen.Held(keys)
+    phone = g.device["id"]
+    g.held = web_screen.Held(
+        player_seat.PhoneInput(lambda: game_plays.hand(phone) or keys)
+    )
     sid = server_control.register_session(g.device, "control", websocket.remote_addr)
     try:
         await websocket_session(sid)
@@ -3983,7 +3991,8 @@ async def websocket_session(session_id):
                         fx = min(1.0, max(0.0, fx))
                         fy = min(1.0, max(0.0, fy))
                         # no reply on success: a drag sends it many times a second
-                        mover.move(x + fx * (w - 1), y + fy * (h - 1))
+                        pointer = game_plays.hand(device["id"]) or mover
+                        pointer.move(x + fx * (w - 1), y + fy * (h - 1))
                     except Exception as e:
                         await websocket.send(
                             json.dumps({"error": f"Failed to move cursor: {str(e)}"})
@@ -3996,7 +4005,8 @@ async def websocket_session(session_id):
                     fx, fy = args
                     if area and math.isfinite(fx) and math.isfinite(fy):
                         x, y, w, h = area
-                        mover.move(
+                        pointer = game_plays.hand(device["id"]) or mover
+                        pointer.move(
                             x + min(1.0, max(0.0, fx)) * (w - 1),
                             y + min(1.0, max(0.0, fy)) * (h - 1),
                         )
@@ -4009,7 +4019,8 @@ async def websocket_session(session_id):
                         if command == "key_event":
                             g.held.key(what, bool(down))
                         else:
-                            await mover.settle()  # it lands where the pointer was sent
+                            if not game_plays.hand(device["id"]):
+                                await mover.settle()  # it lands where the pointer was sent
                             g.held.button(what, bool(down))
                     except Exception as e:
                         await websocket.send(
@@ -4030,12 +4041,14 @@ async def websocket_session(session_id):
                         view_id, fx, fy, phase = args
                         if phase not in ("start", "move", "end"):
                             raise ValueError("phase must be start, move or end")
+                        hand = game_plays.hand(device["id"])
                         if phase == "end":
+                            g.held.button(0, False)  # held by "start" in a game with its own seat
                             # only a drag of this kind: a window drag from the touch area stays
                             if drag_modifier == PLAIN_DRAG:
                                 await stop_drag()
                             continue
-                        if phase == "move" and drag_modifier != PLAIN_DRAG:
+                        if phase == "move" and not hand and drag_modifier != PLAIN_DRAG:
                             continue  # a move that arrives after the end
                         if not all(
                             isinstance(v, (int, float))
@@ -4059,8 +4072,10 @@ async def websocket_session(session_id):
                         x, y, w, h = rect
                         fx = min(1.0, max(0.0, fx))
                         fy = min(1.0, max(0.0, fy))
-                        mover.move(x + fx * (w - 1), y + fy * (h - 1))
-                        if phase == "start":
+                        (hand or mover).move(x + fx * (w - 1), y + fy * (h - 1))
+                        if phase == "start" and hand:
+                            g.held.button(0, True)
+                        elif phase == "start":
                             await start_drag(
                                 PLAIN_DRAG
                             )  # waits for the move, then presses
@@ -4165,7 +4180,8 @@ async def websocket_session(session_id):
                             for v in (dx, dy)
                         ):
                             raise ValueError("numbers expected")
-                        keys.mouse_move(dx, dy)  # no reply on success: ~100 a second
+                        # no reply on success: ~100 a second
+                        (game_plays.hand(device["id"]) or keys).mouse_move(dx, dy)
                     except Exception as e:
                         await websocket.send(
                             json.dumps(
@@ -4208,6 +4224,9 @@ async def websocket_session(session_id):
                         )
                         continue
                     try:
+                        if hand := game_plays.hand(device["id"]):
+                            hand.type_text(text)
+                            continue
                         await asyncio.get_running_loop().run_in_executor(
                             None, type_text, text
                         )
@@ -4226,7 +4245,7 @@ async def websocket_session(session_id):
                         continue
                     try:
                         key = args[0]
-                        keys.press_key(key)
+                        (game_plays.hand(device["id"]) or keys).press_key(key)
                         await websocket.send(
                             json.dumps({"status": f"Key pressed: {key}"})
                         )
@@ -4488,7 +4507,10 @@ async def websocket_session(session_id):
                     try:
                         direction = args[0]
                         notches = int(args[1]) if len(args) > 1 else 1
-                        if direction in ("up", "down"):
+                        hand = game_plays.hand(device["id"])
+                        if hand and direction in ("up", "down", "left", "right"):
+                            hand.scroll(direction, max(1, min(notches, 1000)))
+                        elif direction in ("up", "down"):
                             scroller.add(direction, max(1, min(notches, 1000)))
                         else:  # left / right: rare, sent as they come
                             await asyncio.get_running_loop().run_in_executor(
@@ -4558,7 +4580,13 @@ async def websocket_session(session_id):
                         continue
                     try:
                         button, action = args
-                        if action == "full" and button in JFF_CLICKS:
+                        if hand := game_plays.hand(device["id"]):
+                            if action == "full":
+                                hand.click(button)
+                            else:  # let go when the phone goes away
+                                number = web_screen.BUTTONS.index(button)
+                                g.held.button(number, action == "press")
+                        elif action == "full" and button in JFF_CLICKS:
                             # the click goes on another connection: the moves before it come first
                             await mover.settle()
                             jff.click(JFF_CLICKS[button])
