@@ -67,6 +67,7 @@ import phone_screen
 import player_seat
 import virtual_touch
 import web_screen
+import uploads
 import x11_primary
 from jff_ipc import Jff, JffError, WindowStreamConn, CastConn, connect_unix
 from stream_rate import SAMPLE_S, PhoneSocket, RateControl
@@ -81,6 +82,19 @@ keys = VirtualInput()
 app = Quart(__name__)
 # the only request body read before a phone is paired is /pair's: keep every body small
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
+
+class PhoneRequest(app.request_class):
+    """Only a piece of a file from the phone may be bigger."""
+
+    def __init__(self, method, scheme, path, *args, **kwargs):
+        if path.startswith("/api/upload/"):
+            kwargs["max_content_length"] = uploads.CHUNK
+        super().__init__(method, scheme, path, *args, **kwargs)
+
+
+app.request_class = PhoneRequest
+file_uploads = uploads.Uploads()
 
 
 @app.before_serving
@@ -1283,6 +1297,76 @@ async def phone_notification():
     if not phone_notifications.show(note):
         return jsonify({"error": "notify-send is not installed on the PC"}), 501
     return jsonify({"status": "ok"})
+
+
+async def upload_step(step, *args):
+    """Runs one step of a file from the phone in a thread: (what it gave, None) or (None, the error to answer)."""
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, step, *args), None
+    except (uploads.UploadError, ValueError, OSError) as e:
+        return None, (jsonify({"error": getattr(e, "strerror", None) or str(e)}), 409)
+
+
+@app.route("/api/upload", methods=["POST"])
+async def upload_begin():
+    """A file is coming: `{"name", "size", "folder"}`, the last two may be missing."""
+    body = await request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    # only the plain file name counts: no folder, no ".." can take it out of the upload folder
+    name = security.safe_filename(body.get("name"))
+    size, folder = body.get("size"), body.get("folder") or ""
+    if name is None:
+        return jsonify({"error": "invalid file name"}), 400
+    if not isinstance(folder, str) or not (size is None or type(size) is int and size >= 0):
+        return jsonify({"error": "invalid folder or size"}), 400
+    device = g.device["id"]
+    key, error = await upload_step(
+        lambda: file_uploads.begin(device, upload_directory(folder), name, size)
+    )
+    return error or jsonify({"id": key, "chunk": uploads.CHUNK})
+
+
+@app.route("/api/upload/<key>", methods=["POST"])
+async def upload_piece(key):
+    """A piece of the file as the body, `?at=` is where it starts."""
+    at = request.args.get("at", type=int)
+    if at is None or at < 0:
+        return jsonify({"error": "at is missing"}), 400
+    data = await request.get_data()
+    received, error = await upload_step(file_uploads.write, key, g.device["id"], at, data)
+    return error or jsonify({"received": received})
+
+
+@app.route("/api/upload/<key>/finish", methods=["POST"])
+async def upload_finish(key):
+    body = await request.get_json(silent=True)
+    size = body.get("size") if isinstance(body, dict) else None
+    saved, error = await upload_step(file_uploads.finish, key, g.device["id"], size)
+    return error or jsonify({"name": saved[0], "folder": saved[1]})
+
+
+@app.route("/api/upload/<key>/cancel", methods=["POST"])
+async def upload_cancel(key):
+    _, error = await upload_step(file_uploads.cancel, key, g.device["id"])
+    return error or jsonify({"status": "ok"})
+
+
+SPEED_SECONDS_MAX = 10
+
+
+@app.route("/api/speed")
+async def speed_test():
+    """Data for `?seconds=`, as fast as it goes: jftv measures the network with it."""
+    seconds = max(1, min(request.args.get("seconds", 5, type=int), SPEED_SECONDS_MAX))
+
+    async def data():
+        part = os.urandom(64 * 1024)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            yield part
+
+    headers = {"Content-Type": "application/octet-stream", "Cache-Control": "no-store"}
+    return data(), 200, headers
 
 
 @app.route("/api/notes/sync", methods=["POST"])
